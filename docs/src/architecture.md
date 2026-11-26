@@ -121,6 +121,23 @@ and returns its count. Ctrl-C is converted to `InterruptException`
 (`Base.exit_on_sigint(false)`) and takes the same path, so an interrupt
 loses no data.
 
+A capture ends by stopping the producer, waiting for the sink and closing the
+part, and only then is its sidecar finalized. These steps run to their end: a
+further interrupt while they run is recorded and does not shorten them, so a
+second Ctrl-C costs no print and no part grows after its sidecar has left
+`running`. The wait is bounded at 5 s for a producer that does not end, plus
+the last write.
+
+Julia throws the interrupt in whichever task its first thread is running.
+With an interactive thread, which is Julia's default and what
+`--threads=auto` gives, that is the task that runs the session, and the
+above holds. Started with `--threads=1` or `--threads=N,0`, the session's
+tasks share that thread: an interrupt that lands in the producer ends the
+session as cleanly, and one that lands in the sink task ends it with the
+prints the sink had not yet written lost, at most one flush interval of them.
+The log says so, and a capture started without an interactive thread warns of
+it at the start.
+
 ## 5. Failure handling
 
 - **Reconnection**: jittered exponential backoff

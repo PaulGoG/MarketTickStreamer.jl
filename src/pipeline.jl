@@ -791,6 +791,7 @@ function _run_stream(
     stop::Threads.Atomic{Bool},
 )
     provider === nothing && (provider = _provider_from_config(cfg))
+    _warn_shared_thread()
     delay = feed_delay_ns(provider)
     delay > 0 &&
         @info "delayed feed; market-hours guards shifted" delay_s = delay ÷ NS_PER_SEC
@@ -853,31 +854,36 @@ function _run_stream(
             close_sink!(sink)
             rethrow()
         end
-        close_ns === nothing || schedule_close_stop!(session, close_ns)
-        @info "session started" id = sid raw = sink.path symbols = cfg.symbols
-
-        on_flush = function (n, tot)
-            @info "flushed batch" batch = n total = tot
-            occ = _occupancy(session.channel)
-            occ > 0.8 * cfg.channel_capacity &&
-                @warn "tick channel nearly full; sink lagging" occupancy = occ capacity =
-                    cfg.channel_capacity
-            f = free_disk_gb(cfg.raw_dir)
-            if f < cfg.min_free_disk_gb
-                @error "free disk below limit; stopping session" free_gb =
-                    round(f; digits = 2)
-                stop!(session)
-            end
-        end
-        sink_task = Threads.@spawn run_sink!(
-            session.channel,
-            sink;
-            flush_interval_s = cfg.flush_interval_s,
-            flush_max_ticks = cfg.flush_max_ticks,
-            on_flush,
-        )
-
+        # The producer runs from here on: whatever ends the lines below, the
+        # capture ends in `_end_capture!`.
+        sink_task = nothing
         try
+            close_ns === nothing || schedule_close_stop!(session, close_ns)
+            @info "session started" id = sid raw = sink.path symbols = cfg.symbols
+
+            on_flush = function (n, tot)
+                # Kept as the sink writes, so the count is the sink's own even
+                # when its task does not live to return it.
+                summary.ticks = tot
+                @info "flushed batch" batch = n total = tot
+                occ = _occupancy(session.channel)
+                occ > 0.8 * cfg.channel_capacity &&
+                    @warn "tick channel nearly full; sink lagging" occupancy = occ capacity =
+                        cfg.channel_capacity
+                f = free_disk_gb(cfg.raw_dir)
+                if f < cfg.min_free_disk_gb
+                    @error "free disk below limit; stopping session" free_gb =
+                        round(f; digits = 2)
+                    stop!(session)
+                end
+            end
+            sink_task = Threads.@spawn run_sink!(
+                session.channel,
+                sink;
+                flush_interval_s = cfg.flush_interval_s,
+                flush_max_ticks = cfg.flush_max_ticks,
+                on_flush,
+            )
             summary.ticks = fetch(sink_task)
             # A session in which no connection opened and no print arrived never
             # reached the venue, whatever ended it: an upgrade left unanswered is
@@ -890,25 +896,19 @@ function _run_stream(
             # An interrupt can land in the producer task instead of this one.
             session.outcome[] === :interrupted && (summary.status = "interrupted")
         catch e
-            if has_wrapped_exception(e, InterruptException)
+            if e isa InterruptException
                 summary.status = "interrupted"
                 @info "interrupt; shutting down"
+            elseif has_wrapped_exception(e, InterruptException)
+                # It landed in the sink task and arrives as that task's failure.
+                summary.status = "interrupted"
+                @warn SINK_INTERRUPTED
             else
                 summary.status = "failed"
             end
             rethrow()
         finally
-            stop!(session)                       # idempotent; unblocks the producer
-            if !istaskfailed(sink_task)
-                try
-                    summary.ticks = fetch(sink_task)     # final drain + flush
-                catch e
-                    e isa InterruptException && rethrow()
-                    summary.status = "failed"
-                    @error "sink failed while draining" exception = (e, catch_backtrace())
-                end
-            end
-            close_sink!(sink)
+            _end_capture!(summary, session, sink_task, sink)
             files = _session_raw_files(cfg, sid)
             @info "session finished" status = summary.status ticks = summary.ticks files =
                 length(files) meta = summary.meta_path frames = session.stats[].frames reconnects =
@@ -926,6 +926,63 @@ end
 _capture_result(::Nothing) = (; ticks = 0, raw_files = String[], status = "interrupted")
 _capture_result(final::SessionSummary) =
     (; ticks = final.ticks, raw_files = final.raw_files, status = final.status)
+
+# Julia throws an interrupt in the task its first thread is running. With an
+# interactive thread that is the task running the session, which shuts the
+# capture down. Without one the session's tasks share the thread, and the
+# interrupt can end the sink task instead, with the batch it was holding.
+_warn_shared_thread(interactive::Integer = Threads.nthreads(:interactive)) =
+    interactive == 0 &&
+    @warn "no interactive thread: an interrupt can end the sink task and lose the " *
+          "prints it has not written; start Julia without --threads=1 or --threads=N,0"
+
+const SINK_INTERRUPTED = "interrupt in the sink task; prints it had not written are lost"
+
+# The end of a capture: the producer is stopped, the sink writes what the
+# channel still holds, and the part is closed. The envelope finalizes the
+# sidecar next, and a part does not grow once its sidecar has left `running`,
+# so this runs to its end whatever arrives: an interrupt that lands in it is
+# recorded and the steps, each safe to repeat, start over. The wait is for the
+# channel to close, which `stop!` bounds at `STOP_GRACE_S` when the producer
+# does not end, and for the last batch to be written. `sink_task` is `nothing`
+# when the capture ended before the sink started.
+function _end_capture!(
+    summary::SessionSummary,
+    session::LiveSession,
+    sink_task::Union{Nothing,Task},
+    sink::RawSink,
+)
+    while true
+        try
+            stop!(session)                       # unblocks the producer
+            sink_task === nothing || _drain_sink!(summary, sink_task)
+            close_sink!(sink)
+            return nothing
+        catch e
+            e isa InterruptException || rethrow()
+            summary.status == "failed" || (summary.status = "interrupted")
+        end
+    end
+end
+
+# Wait for the sink to end and take its count. A sink that had failed before
+# is left alone: the wait that met the failure recorded it.
+function _drain_sink!(summary::SessionSummary, sink_task::Task)
+    istaskfailed(sink_task) && return nothing
+    try
+        summary.ticks = fetch(sink_task)         # final drain and flush
+    catch e
+        e isa InterruptException && rethrow()    # landed in this task
+        if has_wrapped_exception(e, InterruptException)
+            summary.status == "failed" || (summary.status = "interrupted")
+            @warn SINK_INTERRUPTED
+        else
+            summary.status = "failed"
+            @error "sink failed while draining" exception = (e, catch_backtrace())
+        end
+    end
+    return nothing
+end
 
 _unfinished_marked(_, _) = "fetched before the day ended"
 

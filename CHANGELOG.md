@@ -7,6 +7,22 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ## [Unreleased]
 
 ### Fixed
+- A second interrupt while a capture shut down cut the shutdown short: the
+  sidecar was finalized with `ticks = 0` while the sink still held the prints
+  of its last batch, which a script that exited lost and a longer-lived
+  process wrote into the part afterwards. The shutdown now runs to its end,
+  at most 5 s for a producer that does not stop plus the last write, and
+  further interrupts do not shorten it. An interrupt between the start of the
+  producer and the start of the sink left the producer running and the part
+  open; the producer is stopped and the part closed.
+- A capture whose sink task was ended by an interrupt recorded `ticks = 0`
+  whatever the sink had written. The count is the sink's own, kept batch by
+  batch. A sink ended that way during the final drain was recorded `failed`;
+  it is `interrupted`. Julia delivers an interrupt to the sink task only when
+  it runs without an interactive thread (`--threads=1`, `--threads=N,0`); the
+  batch the sink held is then lost, which the log now says, and a capture
+  started that way warns of it. The architecture page states where an
+  interrupt lands.
 - Overview figure: the note of the waiting-time panel counted a day without a
   print inside `session` as a pooled session and the boundaries on either
   side of it as excluded gaps. It counts the days that have prints and the
