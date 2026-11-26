@@ -237,28 +237,52 @@ function _within_session(
 end
 
 """
-    _pooled_gaps(days; continuous) -> (gaps, excluded)
+    _pooled_gaps(days; continuous) -> (gaps, excluded, pooled)
 
 Waiting times [s] pooled over per-day processed tables `(date, DataFrame)`,
-sorted by date, and the number of between-day gaps left out.
+sorted by date, with the number of gaps between pooled days that were left
+out and the number of days pooled.
 
 Within a day every gap counts. Between two days the gap spans a closure and
 is not a waiting time of the arrival process, so it is dropped. On a venue
 that never closes (`continuous = true`) midnight is not a boundary: the wait
 across it is kept whenever the next calendar day is present, and only gaps
 across missing days are dropped.
+
+A day without a print is not pooled and bounds no gap: the two days on
+either side of it are separated by one gap, which is left out, also on a
+venue that never closes.
 """
 function _pooled_gaps(days::AbstractVector{<:Tuple{Date,DataFrame}}; continuous::Bool)
     gaps = Float64[]
     bridged = 0
+    pooled = 0
     for (i, (date, df)) in enumerate(days)
+        isempty(df.time_ns) && continue
+        pooled += 1
         t = sort(df.time_ns)
         append!(gaps, diff(t) ./ NS_PER_SEC)
-        (continuous && i < length(days) && !isempty(t)) || continue
+        (continuous && i < length(days)) || continue
         next_date, next_df = days[i+1]
         (next_date == date + Day(1) && !isempty(next_df.time_ns)) || continue
         push!(gaps, (minimum(next_df.time_ns) - t[end]) / NS_PER_SEC)
         bridged += 1
     end
-    return gaps, max(length(days) - 1, 0) - bridged
+    return gaps, max(pooled - 1, 0) - bridged, pooled
+end
+
+"""
+    _pooling_note(pooled, excluded; continuous) -> String
+
+The annotation of the overview's waiting-time panel: the days pooled and the
+gaps between them that were left out, as [`_pooled_gaps`](@ref) counts both.
+"""
+function _pooling_note(pooled::Integer, excluded::Integer; continuous::Bool)
+    if excluded == 0
+        pooled == 1 && return continuous ? "1 day pooled" : "1 session pooled"
+        return "$pooled contiguous days pooled"
+    end
+    return "$pooled sessions pooled; $excluded between-session " *
+           (excluded == 1 ? "gap" : "gaps") *
+           " excluded"
 end

@@ -49,6 +49,7 @@ using MarketTickStreamer:
     _hhmm_ticks,
     _local_hour,
     _pooled_gaps,
+    _pooling_note,
     _read_processed,
     _row_price_forming,
     _safesave,
@@ -427,12 +428,10 @@ function MarketTickStreamer.overview_figure(
 
     # Panel 3: waiting-time CCDF pooled over the prints inside the session
     continuous = session_len == 24
-    dts, excluded = _pooled_gaps(pooled; continuous)
-    pooling_note =
-        excluded == 0 ? "$nd contiguous days pooled" :
-        "$nd sessions pooled; $excluded between-session " *
-        (excluded == 1 ? "gap" : "gaps") *
-        " excluded"
+    # The note counts the days that have a print inside the session; every
+    # day keeps its slot in panels 1 and 2.
+    dts, excluded, npooled = _pooled_gaps(pooled; continuous)
+    pooling_note = _pooling_note(npooled, excluded; continuous)
     x3, y3 = _ccdf(dts)
     ax3 = Axis(
         fig[2, 1];

@@ -6,6 +6,12 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Overview figure: the note of the waiting-time panel counted a day without a
+  print inside `session` as a pooled session and the boundaries on either
+  side of it as excluded gaps. It counts the days that have prints and the
+  gaps between them; one day reads "1 session pooled" or "1 day pooled".
+
 ## [2.3.0] - 2026-11-26
 
 Corrections from a second, independent review of 2.2.1. Three producers
