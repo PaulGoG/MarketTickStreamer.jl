@@ -1255,7 +1255,17 @@ end
             println(sink.io, MarketTickStreamer.trade_to_json(sample_trade(2)))
             session = bare_session()
             summary = MarketTickStreamer.SessionSummary()
-            sink_task = Threads.@spawn (sleep(0.3); throw(InterruptException()))
+            # The sink ends 0.2 s after the stop: `_end_capture!` stops the
+            # session first and waits for the sink while it still runs.
+            sink_task = let s = session
+                Threads.@spawn begin
+                    while !s.stop[]
+                        sleep(0.01)
+                    end
+                    sleep(0.2)
+                    throw(InterruptException())
+                end
+            end
             err = try
                 Base.CoreLogging.with_logger(ThrowingLogger()) do
                     MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
@@ -1274,7 +1284,17 @@ end
             write_batch!(sink, [sample_trade(1)])
             session = bare_session()
             summary = MarketTickStreamer.SessionSummary()
-            sink_task = Threads.@spawn (sleep(0.3); error("sink broke"))
+            # The sink ends 0.2 s after the stop: `_end_capture!` stops the
+            # session first and waits for the sink while it still runs.
+            sink_task = let s = session
+                Threads.@spawn begin
+                    while !s.stop[]
+                        sleep(0.01)
+                    end
+                    sleep(0.2)
+                    error("sink broke")
+                end
+            end
             err = try
                 Base.CoreLogging.with_logger(ThrowingLogger()) do
                     MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
@@ -1293,7 +1313,17 @@ end
             write_batch!(sink, [sample_trade(1)])
             session = bare_session()
             summary = MarketTickStreamer.SessionSummary()
-            sink_task = Threads.@spawn (sleep(0.3); throw(InterruptException()))
+            # The sink ends 0.2 s after the stop: `_end_capture!` stops the
+            # session first and waits for the sink while it still runs.
+            sink_task = let s = session
+                Threads.@spawn begin
+                    while !s.stop[]
+                        sleep(0.01)
+                    end
+                    sleep(0.2)
+                    throw(InterruptException())
+                end
+            end
             @test_logs (:warn, MarketTickStreamer.SINK_INTERRUPTED) begin
                 MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
             end
@@ -1307,7 +1337,17 @@ end
             write_batch!(sink, [sample_trade(1)])
             session = bare_session()
             summary = MarketTickStreamer.SessionSummary()
-            sink_task = Threads.@spawn (sleep(0.3); error("sink broke"))
+            # The sink ends 0.2 s after the stop: `_end_capture!` stops the
+            # session first and waits for the sink while it still runs.
+            sink_task = let s = session
+                Threads.@spawn begin
+                    while !s.stop[]
+                        sleep(0.01)
+                    end
+                    sleep(0.2)
+                    error("sink broke")
+                end
+            end
             logger = InterruptOnceLogger()
             Base.CoreLogging.with_logger(logger) do
                 MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
