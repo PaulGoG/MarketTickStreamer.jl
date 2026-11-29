@@ -141,6 +141,20 @@ using UnicodePlots: UnicodePlots
                 [(Date(2026, 7, 29), before_open), (Date(2026, 7, 30), df)],
             ),
         ) == 1
+        # The note of the waiting-time panel counts the days that have a print
+        # inside the session: two of two, then one of two.
+        notes(fig) = [
+            t for p in filter(x -> x isa CairoMakie.Axis, fig.content)[3].scene.plots if
+            p isa CairoMakie.Makie.Text for t in vcat(p.text[])
+        ]
+        @test "2 sessions pooled; 1 between-session gap excluded" in
+              notes(overview_figure("AAPL", days))
+        @test "1 session pooled" in notes(
+            overview_figure(
+                "AAPL",
+                [(Date(2026, 7, 29), before_open), (Date(2026, 7, 30), df)],
+            ),
+        )
         # A session whose prints are all odd lots is drawn from them, also when
         # a price-forming print lies before the open.
         odd = copy(df)

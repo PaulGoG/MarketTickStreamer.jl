@@ -212,6 +212,35 @@ end
         [none(Date(2026, 9, 18)), none(Date(2026, 9, 19))];
         continuous = true,
     ) == (Float64[], 0, 0)
+    # On a venue that never closes: an empty day ahead of two adjacent days
+    # leaves their midnight wait in; two empty days in a row, or one after a
+    # kept midnight, cost one gap.
+    @test M._pooled_gaps(
+        [
+            none(Date(2026, 9, 17)),
+            day(Date(2026, 9, 18), [10, 11, 13]),
+            day(Date(2026, 9, 19), [20, 24]),
+        ];
+        continuous = true,
+    ) == ([1.0, 2.0, 7.0, 4.0], 0, 2)
+    @test M._pooled_gaps(
+        [
+            day(Date(2026, 9, 18), [10, 11, 13]),
+            none(Date(2026, 9, 19)),
+            none(Date(2026, 9, 20)),
+            day(Date(2026, 9, 21), [20, 24]),
+        ];
+        continuous = true,
+    ) == ([1.0, 2.0, 4.0], 1, 2)
+    @test M._pooled_gaps(
+        [
+            day(Date(2026, 9, 18), [10, 11, 13]),
+            day(Date(2026, 9, 19), [20, 24]),
+            none(Date(2026, 9, 20)),
+            day(Date(2026, 9, 22), [50, 51]),
+        ];
+        continuous = true,
+    ) == ([1.0, 2.0, 7.0, 4.0, 1.0], 1, 3)
     # The overview's distribution panels take the prints inside the session.
     # New York on 2026-07-30 is UTC-4: prints at 08:00, 10:00:00, 10:00:01,
     # 15:00 and 18:00 local, then a day whose one print comes at 20:00.
@@ -246,6 +275,12 @@ end
           "5 sessions pooled; 1 between-session gap excluded"
     @test M._pooling_note(6, 3; continuous = false) ==
           "6 sessions pooled; 3 between-session gaps excluded"
+    # on a whole-day session the units are days and the gaps lie across missing days
+    @test M._pooling_note(2, 0; continuous = true) == "2 contiguous days pooled"
+    @test M._pooling_note(3, 1; continuous = true) ==
+          "3 days pooled; 1 gap across missing days excluded"
+    @test M._pooling_note(4, 2; continuous = true) ==
+          "4 days pooled; 2 gaps across missing days excluded"
     _, n_excluded, n_pooled = M._pooled_gaps(inside; continuous = false)
     @test M._pooling_note(n_pooled, n_excluded; continuous = false) == "1 session pooled"
     # both bounds belong to the session; the whole day is the input itself

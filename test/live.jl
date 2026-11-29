@@ -1032,12 +1032,19 @@ end
     # removed again at the end of the testset. The sink calls it from its own
     # task, so the exception ends that task as an interrupt landing there does.
     @eval const SINK_INTERRUPT = Ref(false)
+    # How many prints of that batch reach the part's buffer before the
+    # interrupt: an interrupt partway through a write.
+    @eval const SINK_PARTIAL = Ref(0)
     @eval function MarketTickStreamer.write_batch!(
         s::MarketTickStreamer.RawSink,
         trades::Vector{MarketTickStreamer.Trade},
     )
         if SINK_INTERRUPT[]
             SINK_INTERRUPT[] = false
+            foreach(
+                t -> println(s.io, MarketTickStreamer.trade_to_json(t)),
+                trades[1:min(SINK_PARTIAL[], length(trades))],
+            )
             throw(InterruptException())
         end
         return invoke(
@@ -1180,6 +1187,25 @@ end
             @test result.status == meta["status"] == "interrupted"
             @test result.ticks == meta["ticks"] == 3
             @test countlines(part(toml)) == 3
+
+            # The interrupt ends the sink task partway through its second
+            # write: one print of that batch is in the part's buffer, and
+            # closing the part writes it out. The count is of the batches the
+            # sink completed; the part holds one line more, and every line
+            # reads back.
+            toml = clockless("midbatch"; flush_interval_s = 0.2)
+            SINK_PARTIAL[] = 1
+            result = try
+                Base.invokelatest(run_stream, load_config(toml); provider = SinkCutProvider())
+            finally
+                SINK_PARTIAL[] = 0
+            end
+            meta = sidecar(toml)
+            @test !SINK_INTERRUPT[]
+            @test result.status == meta["status"] == "interrupted"
+            @test result.ticks == meta["ticks"] == 3
+            @test countlines(part(toml)) == 4
+            @test length(read_raw([part(toml)])) == 4
 
             # The interrupt ends the sink task during the final drain: the
             # session is interrupted, not failed, and nothing was written.
