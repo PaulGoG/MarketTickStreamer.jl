@@ -1025,3 +1025,212 @@ end
         )
     end
 end
+
+@testset "live: a capture shuts down to its end through interrupts" begin
+    # Providers that never connect, and a switch that makes the next batch the
+    # sink writes throw one interrupt: a method on the concrete batch type,
+    # removed again at the end of the testset. The sink calls it from its own
+    # task, so the exception ends that task as an interrupt landing there does.
+    @eval const SINK_INTERRUPT = Ref(false)
+    @eval function MarketTickStreamer.write_batch!(
+        s::MarketTickStreamer.RawSink,
+        trades::Vector{MarketTickStreamer.Trade},
+    )
+        if SINK_INTERRUPT[]
+            SINK_INTERRUPT[] = false
+            throw(InterruptException())
+        end
+        return invoke(
+            MarketTickStreamer.write_batch!,
+            Tuple{MarketTickStreamer.RawSink,AbstractVector{MarketTickStreamer.Trade}},
+            s,
+            trades,
+        )
+    end
+    # Puts three prints, leaves them unwritten in the sink's buffer, and ends
+    # only when released, whatever the stop flag says.
+    @eval struct LingeringProvider <: MarketTickStreamer.AbstractProvider end
+    @eval const LINGER_READY = Base.Event()
+    @eval const LINGER_RELEASE = Base.Event()
+    @eval function MarketTickStreamer.stream_protocol!(
+        ch,
+        ::LingeringProvider,
+        cfg,
+        s;
+        kwargs...,
+    )
+        Threads.atomic_add!(s.opens, 1)
+        foreach(i -> put!(ch, sample_trade(i)), 1:3)
+        while isready(ch)
+            sleep(0.01)
+        end
+        notify(LINGER_READY)
+        wait(LINGER_RELEASE)
+    end
+    # Puts three prints, waits until they are on disk, arms the interrupt for the
+    # sink's next write and puts two more.
+    @eval struct SinkCutProvider <: MarketTickStreamer.AbstractProvider end
+    @eval function MarketTickStreamer.stream_protocol!(
+        ch,
+        ::SinkCutProvider,
+        cfg,
+        s;
+        kwargs...,
+    )
+        Threads.atomic_add!(s.opens, 1)
+        foreach(i -> put!(ch, sample_trade(i)), 1:3)
+        deadline = time() + 30
+        while !any(
+            f -> endswith(f, ".jsonl") && countlines(f) == 3,
+            readdir(cfg.raw_dir; join = true),
+        )
+            time() > deadline && error("the first batch was not written")
+            sleep(0.02)
+        end
+        SINK_INTERRUPT[] = true
+        foreach(i -> put!(ch, sample_trade(i)), 4:5)
+        while !s.stop[]
+            sleep(0.05)
+        end
+    end
+    # Puts three prints, leaves them in the sink's buffer, and ends on the stop
+    # flag: the sink's only write is the flush of the final drain.
+    @eval struct DrainCutProvider <: MarketTickStreamer.AbstractProvider end
+    @eval const DRAIN_READY = Base.Event()
+    @eval function MarketTickStreamer.stream_protocol!(
+        ch,
+        ::DrainCutProvider,
+        cfg,
+        s;
+        kwargs...,
+    )
+        Threads.atomic_add!(s.opens, 1)
+        foreach(i -> put!(ch, sample_trade(i)), 1:3)
+        while isready(ch)
+            sleep(0.01)
+        end
+        notify(DRAIN_READY)
+        while !s.stop[]
+            sleep(0.05)
+        end
+    end
+    try
+        mktempdir() do dir
+            # A session that asks nothing of a market clock.
+            function clockless(name; flush_interval_s)
+                toml = mock_config_toml(
+                    mkpath(joinpath(dir, name));
+                    ws_port = 9999,
+                    rest_port = 9998,
+                    require_market_open = false,
+                )
+                write(
+                    toml,
+                    replace(
+                        read(toml, String),
+                        "wait_for_open = false" => "wait_for_open = false\nstop_at_market_close = false",
+                        "flush_interval_s = 0.2" => "flush_interval_s = $flush_interval_s",
+                    ),
+                )
+                return toml
+            end
+            raw_dir(toml) = joinpath(dirname(toml), "data", "raw")
+            files(toml, suffix) =
+                filter(endswith(suffix), readdir(raw_dir(toml); join = true))
+            part(toml) = only(files(toml, ".jsonl"))
+            sidecar(toml) = TOML.parsefile(only(files(toml, ".meta.toml")))["session"]
+
+            # Two interrupts reach the task running the session while it waits
+            # for the sink, the second during the final drain. The producer ends
+            # only when released: the shutdown waits for it, and for the sink's
+            # last batch, which the prints in the buffer make the one write.
+            toml = clockless("linger"; flush_interval_s = 60.0)
+            task = @async Base.invokelatest(
+                run_stream,
+                load_config(toml);
+                provider = LingeringProvider(),
+            )
+            wait(LINGER_READY)
+            sleep(0.3)
+            schedule(task, InterruptException(); error = true)
+            sleep(0.3)
+            schedule(task, InterruptException(); error = true)
+            sleep(0.3)
+            @test !istaskdone(task)
+            notify(LINGER_RELEASE)
+            result = fetch(task)
+            written = countlines(part(toml))
+            meta = sidecar(toml)
+            @test result.status == meta["status"] == "interrupted"
+            @test result.ticks == meta["ticks"] == 3
+            @test written == 3
+            @test basename.(result.raw_files) == [basename(part(toml))]
+            @test meta["raw_files"] == basename.(result.raw_files)
+
+            # An interrupt ends the sink task at its second write: the ticks are
+            # those of the batch before, and the part holds that batch alone.
+            toml = clockless("sinkcut"; flush_interval_s = 0.2)
+            result = Base.invokelatest(
+                run_stream,
+                load_config(toml);
+                provider = SinkCutProvider(),
+            )
+            meta = sidecar(toml)
+            @test !SINK_INTERRUPT[]                      # the interrupt was delivered
+            @test result.status == meta["status"] == "interrupted"
+            @test result.ticks == meta["ticks"] == 3
+            @test countlines(part(toml)) == 3
+
+            # The interrupt ends the sink task during the final drain: the
+            # session is interrupted, not failed, and nothing was written.
+            toml = clockless("draincut"; flush_interval_s = 60.0)
+            task = @async Base.invokelatest(
+                run_stream,
+                load_config(toml);
+                provider = DrainCutProvider(),
+            )
+            wait(DRAIN_READY)
+            sleep(0.3)
+            SINK_INTERRUPT[] = true
+            schedule(task, InterruptException(); error = true)
+            result = fetch(task)
+            @test !SINK_INTERRUPT[]
+            @test result.status == sidecar(toml)["status"] == "interrupted"
+            @test result.ticks == 0 && isempty(result.raw_files)
+            @test isempty(files(toml, ".jsonl"))
+        end
+        # The end of a capture whose sink never started: the producer is
+        # stopped, the part closed, and one that holds nothing removed.
+        mktempdir() do dir
+            sink = open_raw_sink(dir, "s")
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            @test MarketTickStreamer._end_capture!(summary, session, nothing, sink) ===
+                  nothing
+            @test session.stop[] && !isopen(sink.io)
+            @test !isfile(sink.path)
+            @test summary.status == "completed"
+            close(session.channel)       # the stop's bound then finds nothing to close
+            sink = open_raw_sink(dir, "t")
+            write_batch!(sink, [sample_trade(1)])
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            @test MarketTickStreamer._end_capture!(summary, session, nothing, sink) ===
+                  nothing
+            @test session.stop[] && !isopen(sink.io)
+            @test isfile(sink.path) && countlines(sink.path) == 1
+            @test summary.status == "completed"
+            close(session.channel)
+        end
+        # Without an interactive thread the interrupt can end the sink task.
+        @test_logs (:warn, r"interactive thread") MarketTickStreamer._warn_shared_thread(0)
+        @test_logs MarketTickStreamer._warn_shared_thread(1)
+    finally
+        Base.delete_method(
+            which(
+                MarketTickStreamer.write_batch!,
+                Tuple{MarketTickStreamer.RawSink,Vector{MarketTickStreamer.Trade}},
+            ),
+        )
+    end
+end

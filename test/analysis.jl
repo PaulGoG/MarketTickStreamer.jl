@@ -186,11 +186,32 @@ end
         day(Date(2026, 9, 19), [20, 24]),
         day(Date(2026, 9, 21), [50, 51]),          # the 20th is missing
     ]
-    gaps, excluded = M._pooled_gaps(days; continuous = false)
-    @test gaps == [1.0, 2.0, 4.0, 1.0] && excluded == 2
-    gaps, excluded = M._pooled_gaps(days; continuous = true)
-    @test gaps == [1.0, 2.0, 7.0, 4.0, 1.0] && excluded == 1
+    gaps, excluded, pooled = M._pooled_gaps(days; continuous = false)
+    @test gaps == [1.0, 2.0, 4.0, 1.0] && excluded == 2 && pooled == 3
+    gaps, excluded, pooled = M._pooled_gaps(days; continuous = true)
+    @test gaps == [1.0, 2.0, 7.0, 4.0, 1.0] && excluded == 1 && pooled == 3
     @test M._pooled_gaps(days[1:1]; continuous = true) == ([1.0, 2.0], 0, 1)
+    # A day without a print is not pooled and bounds no gap.
+    none(d) = (d, DataFrame(time_ns = Int64[]))
+    around = [
+        day(Date(2026, 9, 18), [10, 11, 13]),
+        none(Date(2026, 9, 19)),
+        day(Date(2026, 9, 20), [20, 24]),
+    ]
+    @test M._pooled_gaps(around; continuous = false) == ([1.0, 2.0, 4.0], 1, 2)
+    @test M._pooled_gaps(around; continuous = true) == ([1.0, 2.0, 4.0], 1, 2)
+    @test M._pooled_gaps(
+        [day(Date(2026, 9, 18), [10, 11, 13]), none(Date(2026, 9, 19))];
+        continuous = true,
+    ) == ([1.0, 2.0], 0, 1)
+    @test M._pooled_gaps(
+        [none(Date(2026, 9, 17)), day(Date(2026, 9, 18), [10, 11, 13])];
+        continuous = false,
+    ) == ([1.0, 2.0], 0, 1)
+    @test M._pooled_gaps(
+        [none(Date(2026, 9, 18)), none(Date(2026, 9, 19))];
+        continuous = true,
+    ) == (Float64[], 0, 0)
     # The overview's distribution panels take the prints inside the session.
     # New York on 2026-07-30 is UTC-4: prints at 08:00, 10:00:00, 10:00:01,
     # 15:00 and 18:00 local, then a day whose one print comes at 20:00.
@@ -217,6 +238,16 @@ end
     @test size(extended[1][2], 1) == 5                   # the input is left as it was
     # the day without a print inside the session is not pooled and bounds no gap
     @test M._pooled_gaps(inside; continuous = false) == ([1.0, 5 * 3600 - 1.0], 0, 1)
+    # the annotation of the waiting-time panel states what was pooled and left out
+    @test M._pooling_note(1, 0; continuous = false) == "1 session pooled"
+    @test M._pooling_note(1, 0; continuous = true) == "1 day pooled"
+    @test M._pooling_note(4, 0; continuous = true) == "4 contiguous days pooled"
+    @test M._pooling_note(5, 1; continuous = false) ==
+          "5 sessions pooled; 1 between-session gap excluded"
+    @test M._pooling_note(6, 3; continuous = false) ==
+          "6 sessions pooled; 3 between-session gaps excluded"
+    _, n_excluded, n_pooled = M._pooled_gaps(inside; continuous = false)
+    @test M._pooling_note(n_pooled, n_excluded; continuous = false) == "1 session pooled"
     # both bounds belong to the session; the whole day is the input itself
     edge = [table(d1, [(9, 30, 0), (16, 0, 0), (16, 0, 1)])]
     @test M._within_session(edge, (9.5, 16.0); tz = ny)[1][2].size == [1.0, 2.0]
