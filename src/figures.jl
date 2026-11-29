@@ -56,8 +56,8 @@ Multi-day diagnostic figure for one symbol from per-day processed tables
 - day × session-minute activity heatmap, with the same day labels,
 - pooled intra-session inter-arrival survival function `P(Δt ≥ x)` over the
   positive gaps between the prints inside `session`, all of them, where the
-  price path draws only those that `price_forming` admits, with the share of
-  zero gaps annotated (overnight gaps
+  price path draws those that `price_forming` admits (all of a session's
+  prints when it has none such), with the share of zero gaps annotated (overnight gaps
   excluded by construction, since they would contaminate the waiting-time
   tail; with a 24-hour `session` midnight is not a boundary, and the wait
   across it is kept whenever the next calendar day is present),

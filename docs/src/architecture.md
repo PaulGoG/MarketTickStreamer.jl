@@ -126,18 +126,19 @@ part, and only then is its sidecar finalized. These steps run to their end: a
 further interrupt while they run is recorded and does not shorten them, so a
 second Ctrl-C costs no print and no part grows after its sidecar has left
 `running`. The wait is bounded at 5 s for a producer that does not end, plus
-the writes of what the channel still holds then, at most `channel_capacity`
-prints in batches of up to `flush_max_ticks`. A write has no bound of its
-own: where one never returns (a file system that has stopped answering),
+the writes of what the sink still holds then: the prints of the batch it is
+collecting, fewer than `flush_max_ticks`, and those left in the channel, at
+most `channel_capacity`, written in batches of up to `flush_max_ticks`. A
+write has no bound of its own: where one never returns (a file system that has stopped answering),
 Ctrl-C does not end the process and SIGTERM does, which leaves the sidecar
 `running` for the next session to reconcile as `aborted`.
 
 Julia throws the interrupt in the task its first thread is running or, while
 that thread is idle, in the task that last waited on it. With an interactive
 thread, which is Julia's default and what `--threads=auto` gives, that is the
-main task, where the scripts call `run_stream`, and the above holds: the
-tasks a capture starts run in the default pool. The session lock's refresh
-timer is one of them by construction. Pidfile pins the timer's task to the
+main task, where the scripts call `run_stream`, and the above holds: no
+other task a capture starts waits on that thread. The session lock's refresh
+timer is kept off it by construction. Pidfile pins the timer's task to the
 thread of the task that takes the lock when that task is pinned itself, as
 the main task is, so the lock is taken from a task of the default pool;
 taken from the main task, the timer would wait on the

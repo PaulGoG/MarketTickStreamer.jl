@@ -424,7 +424,7 @@ function MarketTickStreamer.overview_figure(
     )
 
     # Panels 3 and 4 pool every print inside the session; panel 1 draws the
-    # price-forming ones among them.
+    # price-forming ones among them, or all of a session that has none.
     pooled = _within_session(days, (session_open, session_close); tz)
 
     # Panel 3: waiting-time CCDF pooled over the prints inside the session
