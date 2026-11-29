@@ -998,10 +998,16 @@ function _end_capture!(
     sink_task::Union{Nothing,Task},
     sink::RawSink,
 )
+    # How the sink ended, kept across a repeat of the steps: the repeated drain
+    # finds a failed sink already recorded and returns nothing.
+    ended = nothing
     while true
         try
             stop!(session)                       # unblocks the producer
-            ended = sink_task === nothing ? nothing : _drain_sink!(summary, sink_task)
+            if sink_task !== nothing
+                drained = _drain_sink!(summary, sink_task)
+                drained === nothing || (ended = drained)
+            end
             close_sink!(sink)
             # Logged once the part is closed, so that a log that cannot be
             # written does not leave the part open.
