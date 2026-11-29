@@ -276,13 +276,16 @@ end
 
 The annotation of the overview's waiting-time panel: the days pooled and the
 gaps between them that were left out, as [`_pooled_gaps`](@ref) counts both.
+On a venue that never closes (`continuous = true`) the units are days and the
+gaps left out lie across missing days; otherwise they are sessions and the
+closures between them.
 """
 function _pooling_note(pooled::Integer, excluded::Integer; continuous::Bool)
     if excluded == 0
         pooled == 1 && return continuous ? "1 day pooled" : "1 session pooled"
         return "$pooled contiguous days pooled"
     end
-    return "$pooled sessions pooled; $excluded between-session " *
-           (excluded == 1 ? "gap" : "gaps") *
-           " excluded"
+    gaps = excluded == 1 ? "gap" : "gaps"
+    continuous && return "$pooled days pooled; $excluded $gaps across missing days excluded"
+    return "$pooled sessions pooled; $excluded between-session $gaps excluded"
 end
