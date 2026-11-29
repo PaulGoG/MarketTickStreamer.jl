@@ -999,7 +999,7 @@ function _end_capture!(
     sink::RawSink,
 )
     # How the sink ended, kept across a repeat of the steps: the repeated drain
-    # finds a failed sink already recorded and returns nothing.
+    # finds the sink failed and returns nothing.
     ended = nothing
     while true
         try

@@ -127,8 +127,9 @@ further interrupt while they run is recorded and does not shorten them, so a
 second Ctrl-C costs no print and no part grows after its sidecar has left
 `running`. The wait is bounded at 5 s for a producer that does not end, plus
 the writes of what the sink still holds then: the prints of the batch it is
-collecting, fewer than `flush_max_ticks`, and those left in the channel, at
-most `channel_capacity`, written in batches of up to `flush_max_ticks`. A
+collecting or writing, at most `flush_max_ticks`, and those left in the
+channel, at most `channel_capacity`, written in batches of up to
+`flush_max_ticks`. A
 write has no bound of its own: where one never returns (a file system that has stopped answering),
 Ctrl-C does not end the process and SIGTERM does, which leaves the sidecar
 `running` for the next session to reconcile as `aborted`.
