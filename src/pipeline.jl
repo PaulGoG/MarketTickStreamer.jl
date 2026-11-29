@@ -885,23 +885,25 @@ function _run_stream(
                 on_flush,
             )
             summary.ticks = fetch(sink_task)
-            # A session in which no connection opened and no print arrived never
-            # reached the venue, whatever ended it: an upgrade left unanswered is
-            # ended by stop!'s bound on the producer, which does not set the
-            # outcome.
-            (
-                session.outcome[] === :failed ||
-                (session.opens[] == 0 && summary.ticks == 0)
-            ) && (summary.status = "failed")
-            # An interrupt can land in the producer task instead of this one.
-            session.outcome[] === :interrupted && (summary.status = "interrupted")
-        catch e
-            if e isa InterruptException
+            outcome = session.outcome[]
+            if outcome === :interrupted
+                # An interrupt can land in the producer task instead of this one.
                 summary.status = "interrupted"
+            elseif outcome === :failed || (session.opens[] == 0 && summary.ticks == 0)
+                # A session in which no connection opened and no print arrived
+                # never reached the venue, whatever ended it: an upgrade left
+                # unanswered is ended by stop!'s bound on the producer, which
+                # does not set the outcome.
+                summary.status = "failed"
+            end
+        catch e
+            # A failure recorded above stands, as it does in the envelope.
+            if e isa InterruptException
+                summary.status == "failed" || (summary.status = "interrupted")
                 @info "interrupt; shutting down"
             elseif has_wrapped_exception(e, InterruptException)
                 # It landed in the sink task and arrives as that task's failure.
-                summary.status = "interrupted"
+                summary.status == "failed" || (summary.status = "interrupted")
                 @warn SINK_INTERRUPTED
             else
                 summary.status = "failed"
