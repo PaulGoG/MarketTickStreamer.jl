@@ -82,6 +82,12 @@ in which no connection opened and no print arrived), which exits with a
 nonzero status, but not one that ended by the clock after it connected, or
 by a signal, which exits with status 0.
 
+Keep an interactive thread in `ExecStart`, which `--threads=auto` gives:
+Julia then delivers the stop signal to the task running the session, which
+drains the channel and closes the part. Under `--threads=1` or
+`--threads=N,0` the signal can end the task that writes the prints, with the
+batch it holds ([Architecture](architecture.md), section 4).
+
 ## Enable
 
 ```bash

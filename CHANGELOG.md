@@ -22,7 +22,8 @@ Notable changes to MarketTickStreamer.jl. The format follows
   it runs without an interactive thread (`--threads=1`, `--threads=N,0`); the
   batch the sink held is then lost, which the log now says, and a capture
   started that way warns of it. The architecture page states where an
-  interrupt lands.
+  interrupt lands, and the deployment page why the unit keeps
+  `--threads=auto`.
 - Overview figure: the note of the waiting-time panel counted a day without a
   print inside `session` as a pooled session and the boundaries on either
   side of it as excluded gaps. It counts the days that have prints and the
