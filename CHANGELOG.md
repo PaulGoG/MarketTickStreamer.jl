@@ -35,9 +35,10 @@ waiting-time panel counted days without prints.
   of its last batch, which a script that exited lost and a longer-lived
   process wrote into the part afterwards. The shutdown now runs to its end,
   at most 5 s for a producer that does not stop plus the writes of what the
-  sink and the channel still hold, and further interrupts do not shorten it. An interrupt between the start of the
-  producer and the start of the sink left the producer running and the part
-  open; the producer is stopped and the part closed.
+  sink and the channel still hold, and further interrupts do not shorten it.
+  An interrupt between the start of the producer and the start of the sink
+  left the producer running and the part open; the producer is stopped and
+  the part closed.
 - A capture whose sink task was ended by an error or an interrupt recorded
   `ticks = 0` whatever the sink had written. The count is now kept batch by
   batch as the sink completes them; the part can still hold lines of the
