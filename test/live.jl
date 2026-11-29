@@ -1247,6 +1247,59 @@ end
             @test isfile(sink.path) && countlines(sink.path) == 1
             @test summary.status == "completed"
             close(session.channel)
+            # A sink ended by an interrupt during the drain, under a log that cannot
+            # be written: the part is closed, its buffered line written out, before the
+            # log's error propagates.
+            sink = open_raw_sink(dir, "u")
+            write_batch!(sink, [sample_trade(1)])
+            println(sink.io, MarketTickStreamer.trade_to_json(sample_trade(2)))
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            sink_task = Threads.@spawn (sleep(0.3); throw(InterruptException()))
+            err = try
+                Base.CoreLogging.with_logger(ThrowingLogger()) do
+                    MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ErrorException && occursin("disk full", sprint(showerror, err))
+            @test !isopen(sink.io)
+            @test countlines(sink.path) == 2
+            @test summary.status == "interrupted"
+            close(session.channel)
+            # The same with a sink that fails otherwise.
+            sink = open_raw_sink(dir, "v")
+            write_batch!(sink, [sample_trade(1)])
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            sink_task = Threads.@spawn (sleep(0.3); error("sink broke"))
+            err = try
+                Base.CoreLogging.with_logger(ThrowingLogger()) do
+                    MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ErrorException && occursin("disk full", sprint(showerror, err))
+            @test !isopen(sink.io)
+            @test countlines(sink.path) == 1
+            @test summary.status == "failed"
+            close(session.channel)
+            # Under a log that works, the sink's end is still reported.
+            sink = open_raw_sink(dir, "w")
+            write_batch!(sink, [sample_trade(1)])
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            sink_task = Threads.@spawn (sleep(0.3); throw(InterruptException()))
+            @test_logs (:warn, MarketTickStreamer.SINK_INTERRUPTED) begin
+                MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
+            end
+            @test !isopen(sink.io)
+            @test summary.status == "interrupted"
+            close(session.channel)
         end
         # Without an interactive thread the interrupt can end the sink task.
         @test_logs (:warn, r"interactive thread") MarketTickStreamer._warn_shared_thread(0)

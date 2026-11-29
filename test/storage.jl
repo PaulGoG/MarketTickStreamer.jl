@@ -937,13 +937,6 @@ end
     end
 end
 
-# A logger whose every message throws, as a log file on a full disk would.
-struct ThrowingLogger <: Base.CoreLogging.AbstractLogger end
-Base.CoreLogging.min_enabled_level(::ThrowingLogger) = Base.CoreLogging.Debug
-Base.CoreLogging.shouldlog(::ThrowingLogger, args...) = true
-Base.CoreLogging.catch_exceptions(::ThrowingLogger) = false
-Base.CoreLogging.handle_message(::ThrowingLogger, args...; kwargs...) = error("disk full")
-
 @testset "session lock: a takeover warning that throws leaves no lock held" begin
     mktempdir() do dir
         lockfile = joinpath(dir, ".session.lock")
@@ -973,6 +966,68 @@ Base.CoreLogging.handle_message(::ThrowingLogger, args...; kwargs...) = error("d
         end
         @test startswith(read(lockfile, String), "$(getpid()) ")
         close(held)
+    end
+end
+
+@testset "session lock: the refresh timer keeps off the thread of the task that takes it" begin
+    # Pidfile refreshes a lock from a timer whose task waits on the timer's condition;
+    # made from a sticky task, that task would be pinned to the thread of the one that
+    # took the lock, and Julia's first thread is where an interrupt lands.
+    timer_tasks(lock) = collect(lock.update.cond.waitq)
+    function check_timer(lock)
+        tasks = timer_tasks(lock)
+        @test length(tasks) == 1
+        @test !only(tasks).sticky
+        Threads.nthreads(:interactive) > 0 &&
+            @test Threads.threadpool(only(tasks)) === :default
+    end
+    mktempdir() do dir
+        held = acquire_session_lock(dir)
+        try
+            check_timer(held)
+        finally
+            close(held)
+        end
+        held = fetch(@async acquire_session_lock(dir))
+        try
+            check_timer(held)
+        finally
+            close(held)
+        end
+        lockfile = joinpath(dir, ".session.lock")
+        write(lockfile, "99999999 $(gethostname())")
+        run(`touch -d "10 minutes ago" $lockfile`)
+        held = acquire_session_lock(dir; settle_s = 0.05)
+        try
+            check_timer(held)
+        finally
+            close(held)
+        end
+    end
+    # An interrupt that reaches the waiting task is returned once the awaited task
+    # has ended.
+    t = Threads.@spawn (sleep(0.5); 42)
+    w = @async MarketTickStreamer._wait_through_interrupts(t)
+    sleep(0.1)
+    schedule(w, InterruptException(); error = true)
+    r = fetch(w)
+    @test r isa InterruptException
+    @test istaskdone(t) && fetch(t) == 42
+    # Without an interrupt it returns nothing, also for a task that failed.
+    @test MarketTickStreamer._wait_through_interrupts(Threads.@spawn 1 + 1) === nothing
+    f = Threads.@spawn error("boom")
+    @test MarketTickStreamer._wait_through_interrupts(f) === nothing
+    @test istaskfailed(f)
+    # A failure inside the lock attempt reaches the caller as raised, not wrapped in
+    # a TaskFailedException.
+    mktempdir() do dir
+        err = try
+            MarketTickStreamer._try_session_lock(joinpath(dir, "missing", ".session.lock"))
+            nothing
+        catch e
+            e
+        end
+        @test err isa Base.IOError
     end
 end
 

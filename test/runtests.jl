@@ -119,6 +119,13 @@ sample_trade(i; sym = "AAPL") = Trade(
     i,
 )
 
+# A logger whose every message throws, as a log file on a full disk would.
+struct ThrowingLogger <: Base.CoreLogging.AbstractLogger end
+Base.CoreLogging.min_enabled_level(::ThrowingLogger) = Base.CoreLogging.Debug
+Base.CoreLogging.shouldlog(::ThrowingLogger, args...) = true
+Base.CoreLogging.catch_exceptions(::ThrowingLogger) = false
+Base.CoreLogging.handle_message(::ThrowingLogger, args...; kwargs...) = error("disk full")
+
 # Example scripts are loaded into fresh modules at run time, so their bindings
 # live in a newer world than this file's: both the lookup and the call go
 # through `invokelatest`, or Julia 1.12 warns about the binding access.
