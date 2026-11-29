@@ -1001,8 +1001,11 @@ function _end_capture!(
     while true
         try
             stop!(session)                       # unblocks the producer
-            sink_task === nothing || _drain_sink!(summary, sink_task)
+            ended = sink_task === nothing ? nothing : _drain_sink!(summary, sink_task)
             close_sink!(sink)
+            # Logged once the part is closed, so that a log that cannot be
+            # written does not leave the part open.
+            _log_sink_end(ended)
             return nothing
         catch e
             e isa InterruptException || rethrow()
@@ -1011,8 +1014,9 @@ function _end_capture!(
     end
 end
 
-# Wait for the sink to end and take its count. A sink that had failed before
-# is left alone: the wait that met the failure recorded it.
+# Wait for the sink to end and take its count; return how a sink that did not
+# end normally ended, for `_log_sink_end`. A sink that had failed before is
+# left alone: the wait that met the failure recorded it.
 function _drain_sink!(summary::SessionSummary, sink_task::Task)
     istaskfailed(sink_task) && return nothing
     try
@@ -1021,14 +1025,18 @@ function _drain_sink!(summary::SessionSummary, sink_task::Task)
         e isa InterruptException && rethrow()    # landed in this task
         if has_wrapped_exception(e, InterruptException)
             summary.status == "failed" || (summary.status = "interrupted")
-            @warn SINK_INTERRUPTED
+            return SINK_INTERRUPTED
         else
             summary.status = "failed"
-            @error "sink failed while draining" exception = (e, catch_backtrace())
+            return (e, catch_backtrace())
         end
     end
     return nothing
 end
+
+_log_sink_end(::Nothing) = nothing
+_log_sink_end(message::String) = @warn message
+_log_sink_end(failure::Tuple) = @error "sink failed while draining" exception = failure
 
 _unfinished_marked(_, _) = "fetched before the day ended"
 

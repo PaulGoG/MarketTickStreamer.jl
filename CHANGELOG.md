@@ -37,7 +37,9 @@ Notable changes to MarketTickStreamer.jl. The format follows
   lost, which the log now says, and a capture started that way warns of it.
   The architecture page states where an interrupt lands and what ends a
   shutdown whose last write never returns, and the deployment page why the
-  unit keeps `--threads=auto`.
+  unit keeps `--threads=auto`. How the sink ended is logged once the part is
+  closed, so that a log that cannot be written no longer leaves the part
+  open.
 - Overview figure: the note of the waiting-time panel counted a day without a
   print inside `session` as a pooled session and the boundaries on either
   side of it as excluded gaps. It counts the days that have prints and, of
