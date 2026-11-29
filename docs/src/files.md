@@ -129,7 +129,9 @@ a hard kill leaves at most one, at the end of the part being written.
 
 `[session]`: `id`; `status`; `pid` of the producer; `started_utc` and, once
 finalized, `finished_utc` (ISO 8601, UTC); `ticks`, the prints received and
-written to `raw/`; `ticks_processed`, the prints written to `processed/`, for
+written to `raw/`, counted batch by batch as the writer completes them, so
+that a capture whose writer was ended by an error or an interrupt can hold
+up to one batch more in its parts than `ticks` says; `ticks_processed`, the prints written to `processed/`, for
 a backfill or an import, which differ from `ticks` by the duplicates
 compaction dropped; `raw_files`, the base names of the session's parts;
 `reconciled_utc` when the status was set by reconciliation; `id_breaks`, for

@@ -126,17 +126,30 @@ part, and only then is its sidecar finalized. These steps run to their end: a
 further interrupt while they run is recorded and does not shorten them, so a
 second Ctrl-C costs no print and no part grows after its sidecar has left
 `running`. The wait is bounded at 5 s for a producer that does not end, plus
-the last write.
+the last write. That write has no bound of its own: where it never returns
+(a file system that has stopped answering), Ctrl-C does not end the process
+and SIGTERM does, which leaves the sidecar `running` for the next session to
+reconcile as `aborted`.
 
 Julia throws the interrupt in whichever task its first thread is running.
 With an interactive thread, which is Julia's default and what
-`--threads=auto` gives, that is the task that runs the session, and the
-above holds. Started with `--threads=1` or `--threads=N,0`, the session's
-tasks share that thread: an interrupt that lands in the producer ends the
-session as cleanly, and one that lands in the sink task ends it with the
-prints the sink had not yet written lost, at most one flush interval of them.
-The log says so, and a capture started without an interactive thread warns of
-it at the start.
+`--threads=auto` gives, that is the main task, where the scripts call
+`run_stream`, and the above holds. A capture started in a task of its own
+(`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started
+with `--threads=1` or `--threads=N,0`, the session's tasks share the first
+thread, and where the interrupt lands decides what it does:
+
+- in the producer, it ends the session as cleanly;
+- in the sink task, it ends the session with the prints the sink had not yet
+  written lost: those of the batch it was collecting or writing and those
+  still in the channel. The sidecar's `ticks` then counts the batches the
+  sink completed, and the part can hold lines of the batch it was writing as
+  well. The log says so;
+- in a guard task (the session deadline, the stop at the close, the 5 s bound
+  on the shutdown), it ends that guard alone and the session runs on without
+  it.
+
+A capture started without an interactive thread warns of this at the start.
 
 ## 5. Failure handling
 

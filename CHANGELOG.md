@@ -15,19 +15,26 @@ Notable changes to MarketTickStreamer.jl. The format follows
   further interrupts do not shorten it. An interrupt between the start of the
   producer and the start of the sink left the producer running and the part
   open; the producer is stopped and the part closed.
-- A capture whose sink task was ended by an interrupt recorded `ticks = 0`
-  whatever the sink had written. The count is the sink's own, kept batch by
-  batch. A sink ended that way during the final drain was recorded `failed`;
-  it is `interrupted`. Julia delivers an interrupt to the sink task only when
-  it runs without an interactive thread (`--threads=1`, `--threads=N,0`); the
-  batch the sink held is then lost, which the log now says, and a capture
-  started that way warns of it. The architecture page states where an
-  interrupt lands, and the deployment page why the unit keeps
-  `--threads=auto`.
+- A capture whose sink task was ended by an error or an interrupt recorded
+  `ticks = 0` whatever the sink had written. The count is now kept batch by
+  batch as the sink completes them; the part can still hold lines of the
+  batch the sink was writing when it ended, which the files page states. A
+  sink ended by an interrupt during the final drain was recorded `failed`; it
+  is `interrupted`. Julia delivers an interrupt to the sink task only when it
+  runs without an interactive thread (`--threads=1`, `--threads=N,0`); the
+  prints the sink had not written and those still in the channel are then
+  lost, which the log now says, and a capture started that way warns of it.
+  The architecture page states where an interrupt lands and what ends a
+  shutdown whose last write never returns, and the deployment page why the
+  unit keeps `--threads=auto`.
 - Overview figure: the note of the waiting-time panel counted a day without a
   print inside `session` as a pooled session and the boundaries on either
-  side of it as excluded gaps. It counts the days that have prints and the
-  gaps between them; one day reads "1 session pooled" or "1 day pooled".
+  side of it as excluded gaps. It counts the days that have prints and, of
+  the gaps between consecutive ones, those left out. One day reads
+  "1 session pooled", or "1 day pooled" when the session is the whole day,
+  and on such a session several days with a gap left out read
+  "3 days pooled; 1 gap across missing days excluded" where they read
+  "3 sessions pooled; 1 between-session gap excluded".
 
 ## [2.3.0] - 2026-11-26
 
