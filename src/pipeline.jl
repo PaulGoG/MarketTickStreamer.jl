@@ -346,12 +346,7 @@ function acquire_session_lock(data_dir::AbstractString; settle_s::Real = LOCK_SE
     pidlock::Union{Pidfile.LockMonitor,Bool} = false
     try
         found = ispath(path)
-        # Pidfile warns between judging a lock stale and unlinking it, and a
-        # process's first warning takes about a second to compile; muted, the
-        # gate is held for milliseconds, and the takeover is reported below.
-        pidlock = Logging.with_logger(Logging.NullLogger()) do
-            Pidfile.trymkpidlock(path; stale_age = 120.0)
-        end
+        pidlock = _try_session_lock(path)
     finally
         try
             close(gate)
@@ -380,6 +375,53 @@ function acquire_session_lock(data_dir::AbstractString; settle_s::Real = LOCK_SE
         rethrow()
     end
     return held
+end
+
+# One attempt at the lock. Pidfile refreshes a lock from a timer whose task it
+# makes with the monitor, and that task keeps to the thread of the task that
+# made it. Made from the main task it would run on the first thread, where
+# Julia throws an interrupt in the task that last waited there: from the first
+# refresh on, Ctrl-C would end the timer, leave the lock unrefreshed and not
+# reach the session. The attempt therefore runs in a task of the default pool.
+# Its caller waits for it to end: an interrupt meanwhile releases what the
+# attempt took and is thrown then, and a failure of the attempt is thrown as
+# raised.
+function _try_session_lock(path::AbstractString)
+    attempt = Threads.@spawn begin
+        # Pidfile warns between judging a lock stale and unlinking it, and a
+        # process's first warning takes about a second to compile; muted, the
+        # gate is held for milliseconds, and the takeover is reported later.
+        Logging.with_logger(Logging.NullLogger()) do
+            Pidfile.trymkpidlock(path; stale_age = 120.0)
+        end
+    end
+    interrupt = _wait_through_interrupts(attempt)
+    istaskfailed(attempt) && throw(attempt.exception)
+    pidlock = fetch(attempt)::Union{Pidfile.LockMonitor,Bool}
+    if interrupt !== nothing
+        pidlock isa Pidfile.LockMonitor && close(pidlock)
+        throw(interrupt)
+    end
+    return pidlock
+end
+
+# Wait for `task` to end, whatever arrives meanwhile in the waiting task: the
+# last interrupt that arrived, or `nothing`. The task's own failure is left
+# for the caller to read off it.
+function _wait_through_interrupts(task::Task)
+    interrupt = nothing
+    while !istaskdone(task)
+        try
+            wait(task)
+        catch e
+            if e isa InterruptException
+                interrupt = e
+            elseif !(e isa TaskFailedException)
+                rethrow()
+            end
+        end
+    end
+    return interrupt
 end
 
 # Seconds between taking a lock that replaced an earlier file and checking

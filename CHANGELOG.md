@@ -7,12 +7,23 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ## [Unreleased]
 
 ### Fixed
+- Ctrl-C did not reach a capture that had run for more than a minute. Julia
+  throws an interrupt in the task that last waited on its first thread, and
+  the session lock's refresh timer, made by the task that took the lock, waited
+  there from its first refresh on: the interrupt ended the refresh, and the
+  capture ran on with its lock no longer refreshed. The one SIGINT of a stop
+  by the unit on the deployment page then ended in SIGKILL after
+  `TimeoutStopSec`, the sidecar left `running` and the prints the sink had not
+  written lost. A backfill or an import was exposed only while it waited on
+  that thread after a refresh. The lock is now taken from a task of the
+  default pool, so its timer runs off the first thread. The fault dates from
+  the first release with the session lock.
 - A second interrupt while a capture shut down cut the shutdown short: the
   sidecar was finalized with `ticks = 0` while the sink still held the prints
   of its last batch, which a script that exited lost and a longer-lived
   process wrote into the part afterwards. The shutdown now runs to its end,
-  at most 5 s for a producer that does not stop plus the last write, and
-  further interrupts do not shorten it. An interrupt between the start of the
+  at most 5 s for a producer that does not stop plus the writes of what the
+  channel still holds, and further interrupts do not shorten it. An interrupt between the start of the
   producer and the start of the sink left the producer running and the part
   open; the producer is stopped and the part closed.
 - A capture whose sink task was ended by an error or an interrupt recorded

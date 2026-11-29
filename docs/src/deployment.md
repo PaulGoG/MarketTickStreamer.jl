@@ -86,7 +86,8 @@ Keep an interactive thread in `ExecStart`, which `--threads=auto` gives:
 Julia then delivers the stop signal to the task running the session, which
 drains the channel and closes the part. Under `--threads=1` or
 `--threads=N,0` the signal can end the task that writes the prints, with the
-batch it holds ([Architecture](architecture.md), section 4).
+batch it holds, or another task of the session instead of the session
+([Architecture](architecture.md), section 4).
 
 ## Enable
 

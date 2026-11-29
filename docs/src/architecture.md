@@ -126,15 +126,23 @@ part, and only then is its sidecar finalized. These steps run to their end: a
 further interrupt while they run is recorded and does not shorten them, so a
 second Ctrl-C costs no print and no part grows after its sidecar has left
 `running`. The wait is bounded at 5 s for a producer that does not end, plus
-the last write. That write has no bound of its own: where it never returns
-(a file system that has stopped answering), Ctrl-C does not end the process
-and SIGTERM does, which leaves the sidecar `running` for the next session to
-reconcile as `aborted`.
+the writes of what the channel still holds then, at most `channel_capacity`
+prints in batches of up to `flush_max_ticks`. A write has no bound of its
+own: where one never returns (a file system that has stopped answering),
+Ctrl-C does not end the process and SIGTERM does, which leaves the sidecar
+`running` for the next session to reconcile as `aborted`.
 
-Julia throws the interrupt in whichever task its first thread is running.
-With an interactive thread, which is Julia's default and what
-`--threads=auto` gives, that is the main task, where the scripts call
-`run_stream`, and the above holds. A capture started in a task of its own
+Julia throws the interrupt in the task its first thread is running or, while
+that thread is idle, in the task that last waited on it. With an interactive
+thread, which is Julia's default and what `--threads=auto` gives, that is the
+main task, where the scripts call `run_stream`, and the above holds: the
+tasks a capture starts run in the default pool. The session lock's refresh
+timer is one of them by construction. Pidfile pins the timer's task to the
+thread of the task that takes the lock when that task is pinned itself, as
+the main task is, so the lock is taken from a task of the default pool;
+taken from the main task, the timer would wait on the
+first thread from its first refresh on, a minute into the session, and take
+every interrupt meant for the session. A capture started in a task of its own
 (`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started
 with `--threads=1` or `--threads=N,0`, the session's tasks share the first
 thread, and where the interrupt lands decides what it does:
@@ -147,7 +155,10 @@ thread, and where the interrupt lands decides what it does:
   well. The log says so;
 - in a guard task (the session deadline, the stop at the close, the 5 s bound
   on the shutdown), it ends that guard alone and the session runs on without
-  it.
+  it;
+- in the session lock's refresh timer, it ends the refresh: the session runs
+  on, and ten minutes after the last refresh another starter can break the
+  lock.
 
 A capture started without an interactive thread warns of this at the start.
 
