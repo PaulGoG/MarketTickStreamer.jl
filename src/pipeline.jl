@@ -784,13 +784,15 @@ function run_stream(cfg::Config; provider::Union{AbstractProvider,Nothing} = not
     end
 end
 
+_run_stream(cfg::Config, sid::AbstractString, ::Nothing, stop::Threads.Atomic{Bool}) =
+    _run_stream(cfg, sid, _provider_from_config(cfg), stop)
+
 function _run_stream(
     cfg::Config,
     sid::AbstractString,
-    provider::Union{AbstractProvider,Nothing},
+    provider::AbstractProvider,
     stop::Threads.Atomic{Bool},
 )
-    provider === nothing && (provider = _provider_from_config(cfg))
     _warn_shared_thread()
     delay = feed_delay_ns(provider)
     delay > 0 &&
@@ -1055,12 +1057,10 @@ function run_backfill(cfg::Config; provider::Union{AbstractProvider,Nothing} = n
     end
 end
 
-function _run_backfill(
-    cfg::Config,
-    sid::AbstractString,
-    provider::Union{AbstractProvider,Nothing},
-)
-    provider === nothing && (provider = _provider_from_config(cfg))
+_run_backfill(cfg::Config, sid::AbstractString, ::Nothing) =
+    _run_backfill(cfg, sid, _provider_from_config(cfg))
+
+function _run_backfill(cfg::Config, sid::AbstractString, provider::AbstractProvider)
     processed = String[]
     return _with_session(
         cfg,
