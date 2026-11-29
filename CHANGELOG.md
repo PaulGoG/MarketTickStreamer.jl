@@ -6,6 +6,18 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.3.1] - 2026-11-29
+
+Corrections to the shutdown of a capture and to the overview figure. Ctrl-C,
+and the stop of the systemd unit, did not reach a capture that had run for
+more than a minute: the interrupt ended the session lock's refresh instead,
+and the capture ran on. A second Ctrl-C while a capture shut down cut the
+shutdown short: the prints of the sink's last batch were lost, or written
+after the sidecar was final, and a capture whose writer task ended early
+recorded no ticks. The files page now states what `ticks` counts when the
+writer is ended by an error or an interrupt. The note of the overview's
+waiting-time panel counted days without prints.
+
 ### Fixed
 - Ctrl-C did not reach a capture that had run for more than a minute. Julia
   throws an interrupt in the task that last waited on its first thread, and
@@ -1245,7 +1257,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.0...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...HEAD
+[2.3.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.2.0...v2.2.1
 [2.2.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.1.0...v2.2.0
