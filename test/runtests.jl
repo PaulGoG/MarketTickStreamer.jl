@@ -126,6 +126,31 @@ Base.CoreLogging.shouldlog(::ThrowingLogger, args...) = true
 Base.CoreLogging.catch_exceptions(::ThrowingLogger) = false
 Base.CoreLogging.handle_message(::ThrowingLogger, args...; kwargs...) = error("disk full")
 
+# A logger that throws an interrupt at its first message and records the text
+# of every message after it, as an interrupt landing in a log call would.
+struct InterruptOnceLogger <: Base.CoreLogging.AbstractLogger
+    armed::Base.RefValue{Bool}
+    messages::Vector{String}
+end
+InterruptOnceLogger() = InterruptOnceLogger(Ref(true), String[])
+Base.CoreLogging.min_enabled_level(::InterruptOnceLogger) = Base.CoreLogging.Debug
+Base.CoreLogging.shouldlog(::InterruptOnceLogger, args...) = true
+Base.CoreLogging.catch_exceptions(::InterruptOnceLogger) = false
+function Base.CoreLogging.handle_message(
+    l::InterruptOnceLogger,
+    level,
+    message,
+    args...;
+    kwargs...,
+)
+    if l.armed[]
+        l.armed[] = false
+        throw(InterruptException())
+    end
+    push!(l.messages, string(message))
+    return nothing
+end
+
 # Example scripts are loaded into fresh modules at run time, so their bindings
 # live in a newer world than this file's: both the lookup and the call go
 # through `invokelatest`, or Julia 1.12 warns about the binding access.

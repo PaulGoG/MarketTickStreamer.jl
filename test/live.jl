@@ -1300,6 +1300,24 @@ end
             @test !isopen(sink.io)
             @test summary.status == "interrupted"
             close(session.channel)
+            # An interrupt in the log call after the drain: the steps start over,
+            # the failure recorded by the first drain stands, and the sink's end
+            # is still logged, once.
+            sink = open_raw_sink(dir, "x")
+            write_batch!(sink, [sample_trade(1)])
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            sink_task = Threads.@spawn (sleep(0.3); error("sink broke"))
+            logger = InterruptOnceLogger()
+            Base.CoreLogging.with_logger(logger) do
+                MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
+            end
+            @test !logger.armed[]
+            @test logger.messages == ["sink failed while draining"]
+            @test !isopen(sink.io)
+            @test countlines(sink.path) == 1
+            @test summary.status == "failed"
+            close(session.channel)
         end
         # Without an interactive thread the interrupt can end the sink task.
         @test_logs (:warn, r"interactive thread") MarketTickStreamer._warn_shared_thread(0)
