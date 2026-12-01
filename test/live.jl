@@ -1358,6 +1358,24 @@ end
             @test countlines(sink.path) == 1
             @test summary.status == "failed"
             close(session.channel)
+            # A sink that failed before the end began, as after an interrupt
+            # that landed in the capture's own wait: no wait met the failure,
+            # so the drain records and logs it, over the interrupt.
+            sink = open_raw_sink(dir, "y")
+            write_batch!(sink, [sample_trade(1)])
+            session = bare_session()
+            summary = MarketTickStreamer.SessionSummary()
+            summary.status = "interrupted"
+            sink_task = Threads.@spawn error("sink broke")
+            timedwait(() -> istaskdone(sink_task), 10.0)
+            @test istaskfailed(sink_task)
+            @test_logs (:error, "sink failed while draining") begin
+                MarketTickStreamer._end_capture!(summary, session, sink_task, sink)
+            end
+            @test summary.status == "failed"
+            @test !isopen(sink.io)
+            @test countlines(sink.path) == 1
+            close(session.channel)
         end
         # Without an interactive thread the interrupt can end the sink task.
         @test_logs (:warn, r"interactive thread") MarketTickStreamer._warn_shared_thread(0)

@@ -901,6 +901,9 @@ function _run_stream(
         # The producer runs from here on: whatever ends the lines below, the
         # capture ends in `_end_capture!`.
         sink_task = nothing
+        # Whether the wait below met the sink's failure, which then propagates
+        # from here and is not drained again.
+        sink_met = false
         try
             close_ns === nothing || schedule_close_stop!(session, close_ns)
             @info "session started" id = sid raw = sink.path symbols = cfg.symbols
@@ -941,6 +944,7 @@ function _run_stream(
                 summary.status = "failed"
             end
         catch e
+            e isa TaskFailedException && e.task === sink_task && (sink_met = true)
             # A failure recorded above stands, as it does in the envelope.
             if e isa InterruptException
                 summary.status == "failed" || (summary.status = "interrupted")
@@ -954,7 +958,7 @@ function _run_stream(
             end
             rethrow()
         finally
-            _end_capture!(summary, session, sink_task, sink)
+            _end_capture!(summary, session, sink_met ? nothing : sink_task, sink)
             files = _session_raw_files(cfg, sid)
             @info "session finished" status = summary.status ticks = summary.ticks files =
                 length(files) meta = summary.meta_path frames = session.stats[].frames reconnects =
@@ -991,15 +995,16 @@ const SINK_INTERRUPTED = "interrupt in the sink task; prints it had not written 
 # recorded and the steps, each safe to repeat, start over. The wait is for the
 # channel to close, which `stop!` bounds at `STOP_GRACE_S` when the producer
 # does not end, and for the last batch to be written. `sink_task` is `nothing`
-# when the capture ended before the sink started.
+# when the capture ended before the sink started, or when the capture's own
+# wait met the sink's failure, which then propagates from the capture.
 function _end_capture!(
     summary::SessionSummary,
     session::LiveSession,
     sink_task::Union{Nothing,Task},
     sink::RawSink,
 )
-    # How the sink ended, kept across a repeat of the steps: the repeated drain
-    # finds the sink failed and returns nothing.
+    # How the sink ended, kept across a repeat of the steps; a repeated drain
+    # meets the same end and returns it again.
     ended = nothing
     while true
         try
@@ -1021,10 +1026,9 @@ function _end_capture!(
 end
 
 # Wait for the sink to end and take its count; return how a sink that did not
-# end normally ended, for `_log_sink_end`. A sink that had failed before is
-# left alone: the wait that met the failure recorded it.
+# end normally ended, for `_log_sink_end`. A sink whose failure the capture's
+# own wait met is not drained: that failure propagates from the capture.
 function _drain_sink!(summary::SessionSummary, sink_task::Task)
-    istaskfailed(sink_task) && return nothing
     try
         summary.ticks = fetch(sink_task)         # final drain and flush
     catch e
