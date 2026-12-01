@@ -7,44 +7,50 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ## [Unreleased]
 
 ### Added
-- `DEFAULT_CONFIG` and `BYTES_PER_PRINT` are declared `public`. The README
-  and the manual already named both; they are now covered by the versioning
-  policy, still reached qualified.
+- `DEFAULT_CONFIG` and `BYTES_PER_PRINT` are declared `public`. The manual
+  already documented both; they are now covered by the versioning policy,
+  still reached qualified.
 - `load_config` warns when `backfill.end_date` lies past the time-zone rules
-  TimeZones.jl tabulates for the exchange's zone (for New York, through
-  2037): the request window of a later day cannot be built, and such a
-  backfill failed with `UnhandledTimeError` only when it reached that day. The
-  configuration still loads.
+  TimeZones.jl tabulates for the exchange's zone (for New York, beyond the
+  clock change of March 2038): the request window of a later day cannot be
+  built, and such a backfill failed with `UnhandledTimeError` only when it
+  reached that day. The configuration still loads.
 
 ### Fixed
-- Ctrl-C did not reliably reach a vendor download on several connections
-  (`rest.download_connections > 1`: a backfill from bulk files, the ITCH and
-  IEX fetchers). Julia throws an interrupt in the task that last waited on its
-  first thread, and the connections, with the HTTP.jl tasks each of them
-  made, waited on the caller's thread, the first thread for a script. An
-  interrupt that landed in one of them was lost, or held until the chunk in
-  flight had arrived: measured on a slow server, the first Ctrl-C was lost in
-  both runs, and one transfer ended only 25 s after it. The connections now
-  run in the default pool, as the session lock's refresh does since 2.3.1,
-  and Ctrl-C ends the transfer at once; chunks in flight finish on their own,
-  as before.
-- An IEX capture without the System Event "End of Messages", which the TOPS
-  and DEEP specifications send as the last message of every session, was
+- Ctrl-C did not reliably stop a vendor download (a backfill from bulk files,
+  the ITCH and IEX fetchers), on one connection as on several: it was lost,
+  or held until the chunk in flight had arrived. Julia throws an interrupt in
+  the task its first thread runs or, while that thread idles, in the task that
+  last waited there, and the requests, with the tasks HTTP.jl makes for each,
+  ran on the caller's thread, the first thread for a script. Requests now run
+  in the default pool, as the session lock's refresh does since 2.3.1, and
+  Ctrl-C ends the transfer at once; a request still running writes nothing
+  more to the partial file and ends on its own. Each connection draws its
+  retry jitter from a generator of its own.
+- An IEX TOPS 1.6 or DEEP capture without the System Event "End of Messages",
+  which those protocols send as the last message of every session, was
   reported whole when it ended at a record boundary, as an uncompressed
   capture missing its last packets does. `iex_hist_trades` now reports it
   `truncated`, as `itch50_trades` has done for its own End of Messages since
-  2.1.0, and an import marks its days `<file>.incomplete.toml`. A published
-  HIST file carries the event.
-- Damaged gzip data in an ITCH or IEX file, a corrupt block or a failed CRC-32
-  or length check, was read as a file cut short: the reader returned what it
-  had decoded up to the damage, or the whole file when only the checksum
-  failed, and an import filed the day as merely incomplete. Both readers now
-  throw `IntegrityError`. A gzip member that ends early is still read to the
-  cut and reported `truncated`.
+  2.1.0, and an import marks its days `<file>.incomplete.toml`. A TOPS 1.5
+  capture, which has no System Event, is judged as before. Days imported by
+  earlier releases are not re-marked.
+- Damaged gzip data in an ITCH or IEX file, where zlib detects the damage (a
+  corrupt block, a failed CRC-32 or length check), was read as a file cut
+  short: the reader returned what it had decoded up to the damage, or the
+  whole file when only the checksum failed, and an import filed the day as
+  merely incomplete. Both readers now throw `IntegrityError`, as they do for
+  bytes after the end of the gzip data, which gzip itself ignores with a
+  warning. A gzip member that ends early is still read to the cut and
+  reported `truncated`, as is damage that makes the data appear to end early.
 - A capture whose sink failed after an interrupt had reached the capture
-  itself, in the first moments of its shutdown, was recorded `interrupted`
-  and the sink's error was not logged. It is recorded `failed`, and the error
-  is logged as the sink's end.
+  itself, in the first moments of its shutdown, was recorded `interrupted`,
+  and the sink's error was not logged. It is recorded `failed`, the error
+  logged as "sink failed while draining". A failure of the sink during the
+  capture is now also written to the session's log ("sink failed during the
+  capture") before it is thrown.
+- The compat bound of CodecZlib admitted 0.7.0 to 0.7.6, which lack the
+  `ZlibError` the package imports; it is now 0.7.7.
 
 ## [2.3.1] - 2026-11-29
 

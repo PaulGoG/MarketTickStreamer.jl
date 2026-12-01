@@ -144,12 +144,12 @@ thread of the task that takes the lock when that task is pinned itself, as
 the main task is, so the lock is taken from a task of the default pool;
 taken from the main task, the timer would wait on the first thread from its
 first refresh on, a minute into the session, and take every interrupt meant for
-the session. A vendor download on several connections keeps its connections
-in the default pool for the same reason, so that Ctrl-C reaches a backfill or a
-fetch at once. The market-clock request a capture makes before its session runs
-HTTP.jl's tasks on the first thread while it lasts; an interrupt that lands in
-one of them ends the request and reaches the caller, and a request that timed
-out leaves none of them behind. A capture started in a task of its own
+the session. A vendor download runs its requests in the default pool for the
+same reason, so that Ctrl-C reaches a backfill or a fetch at once. The
+market-clock request a capture makes before its session runs HTTP.jl's tasks on
+the first thread while it lasts; an interrupt that lands in one of them ends the
+request and reaches the caller, and HTTP.jl closes a request that timed out
+within about a second. A capture started in a task of its own
 (`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started with
 `--threads=1` or `--threads=N,0`, the session's tasks share the first thread,
 and where the interrupt lands decides what it does:

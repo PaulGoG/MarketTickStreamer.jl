@@ -127,8 +127,8 @@ public stream_protocol!,
     bump!,
     registered_providers
 
-# Constants the manual names: the configuration template the package installs,
-# and the memory a print takes once read into memory.
+# Constants the manual documents: the configuration template the package
+# installs, and the memory a print takes when a corpus is read into memory.
 public DEFAULT_CONFIG, BYTES_PER_PRINT
 
 include("errors.jl")
