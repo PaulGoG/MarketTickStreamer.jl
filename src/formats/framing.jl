@@ -16,10 +16,10 @@ end
 
 # The message CodecZlib (from 0.7.7) gives a gzip member that ends early, the
 # shape of a partial download, and damage that makes the data appear to end
-# early. Damage zlib detects otherwise (a corrupt block, a failed CRC-32 or
-# length check) comes with zlib's own message, as do two or more bytes after the
-# end of the gzip data, which gzip itself ignores with a warning (a single one
-# gives the truncation message).
+# early. Damage zlib detects otherwise (a corrupt block, a failed CRC-32 or length check)
+# comes with zlib's own message, as do stray bytes after the end of the gzip data,
+# which gzip itself ignores with a warning; a single stray byte, or bytes that begin
+# another zlib or gzip header, give the truncation message.
 const GZIP_CUT_MESSAGE = "the compressed stream may be truncated"
 
 # Fill `buf[len+1:end]` from `io`. Returns `(len, ended, cut)`: `ended` when

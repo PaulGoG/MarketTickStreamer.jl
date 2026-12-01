@@ -288,9 +288,11 @@ Segments of an IEX-TP protocol other than TOPS 1.5, TOPS 1.6 and DEEP 1.0, or
 of a second protocol in one capture, are skipped and counted in a warning.
 
 A gzip capture with damage zlib detects (a corrupt block, a failed CRC-32 or
-length check), or with more than one byte after the end of its gzip data, which
-gzip itself ignores with a warning, throws [`IntegrityError`](@ref); damage that
-makes the data appear to end early, and a single stray byte, read as a cut.
+length check), or with stray bytes after the end of its gzip data such as zero
+padding, which gzip itself ignores with a warning, throws
+[`IntegrityError`](@ref); damage that makes the data appear to end early, a
+single stray byte, and bytes that begin another zlib or gzip header read as a
+cut.
 """
 function iex_hist_trades(
     path::AbstractString;

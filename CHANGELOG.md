@@ -41,10 +41,11 @@ Notable changes to MarketTickStreamer.jl. The format follows
   short: the reader returned what it had decoded up to the damage, or the
   whole file when only the checksum failed, and an import filed the day as
   merely incomplete. Both readers now throw `IntegrityError`, as they do for
-  more than one byte after the end of the gzip data, which gzip itself
-  ignores with a warning. A gzip member that ends early is still read to the
-  cut and reported `truncated`, as are damage that makes the data appear to
-  end early and a single stray byte.
+  stray bytes after the end of the gzip data such as zero padding, which gzip
+  itself ignores with a warning. A gzip member that ends early is still read
+  to the cut and reported `truncated`, as are damage that makes the data
+  appear to end early, a single stray byte and bytes that begin another zlib
+  or gzip header.
 - A capture whose sink failed after an interrupt had reached the capture
   itself, in the first moments of its shutdown, was recorded `interrupted`,
   and the sink's error was not logged. It is recorded `failed`, the error
