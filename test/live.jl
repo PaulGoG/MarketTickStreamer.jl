@@ -765,7 +765,9 @@ end
 
 @testset "live E2E: prints without a recorded connection complete a session" begin
     # An adapter that never calls spawn_watchdog records no opening; its
-    # prints alone show that the session reached the venue.
+    # prints alone show that the session reached the venue. The adapter ends
+    # the session once its prints are in, so the outcome does not depend on
+    # when its task first runs.
     @eval struct FeedProvider <: MarketTickStreamer.AbstractProvider end
     @eval MarketTickStreamer.always_open(::FeedProvider) = true
     @eval function MarketTickStreamer.stream_protocol!(
@@ -776,6 +778,7 @@ end
         kwargs...,
     )
         foreach(i -> put!(ch, sample_trade(i)), 1:3)
+        MarketTickStreamer.stop!(s)
         while !s.stop[]
             sleep(0.05)
         end
@@ -786,7 +789,7 @@ end
                 dir;
                 ws_port = 9999,
                 rest_port = 9998,
-                max_session_hours = 0.0005,       # 1.8 s
+                max_session_hours = 0.01,         # 36 s, a bound only
             ),
         )
         result = run_stream(cfg; provider = FeedProvider())
