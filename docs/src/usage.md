@@ -268,9 +268,10 @@ a broken trade by its id: dropped by default, marked with `"broken"`, or
 kept, the first two reading the file twice. The sidecar's `session.source`
 table records the file's name, size and SHA-256, the format, and the
 reader's statistics (messages, prints, broken, sequence gaps, and whether
-the file ends early: inside a record, or for ITCH before the End of Messages
-event that closes every day). `keep_raw = false` drops the day's NDJSON
-copy after compaction, the vendor file being the record.
+the file ends early: inside a record or a gzip member, or before the End of
+Messages event that closes every day). A gzip file whose compressed data is
+damaged fails the import with `IntegrityError`. `keep_raw = false` drops the
+day's NDJSON copy after compaction, the vendor file being the record.
 
 The processed tree is keyed by symbol and day with no source dimension, so
 an imported day is filed exactly where a capture of that day would be. Give

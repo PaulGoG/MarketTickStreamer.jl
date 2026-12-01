@@ -14,11 +14,17 @@ function _open_day_file(path::AbstractString)
     return magic == UInt8[0x1f, 0x8b] ? GzipDecompressorStream(io) : io
 end
 
+# The message CodecZlib gives a gzip member that ends early, the shape of a
+# partial download. Damage to the compressed data (a corrupt block, a failed
+# CRC-32 or length check) comes with zlib's own message instead.
+const GZIP_CUT_MESSAGE = "the compressed stream may be truncated"
+
 # Fill `buf[len+1:end]` from `io`. Returns `(len, ended, cut)`: `ended` when
-# the stream has no more bytes, `cut` when a gzip member ended early (the
-# shape of a partial download), which ends the stream as well. Once `ended`,
-# the stream is not read again: a cut gzip stream throws on every read.
-function _fill!(io::IO, buf::Vector{UInt8}, len::Int)
+# the stream has no more bytes, `cut` when a gzip member ended early, which
+# ends the stream as well. Once `ended`, the stream is not read again: a cut
+# gzip stream throws on every read. Damaged gzip data throws `IntegrityError`
+# naming `name`.
+function _fill!(io::IO, buf::Vector{UInt8}, len::Int; name::AbstractString = "stream")
     ended = false
     cut = false
     try
@@ -34,6 +40,8 @@ function _fill!(io::IO, buf::Vector{UInt8}, len::Int)
         end
     catch e
         e isa ZlibError || rethrow()
+        e.msg == GZIP_CUT_MESSAGE ||
+            throw(IntegrityError(name, "$name: corrupt gzip data ($(e.msg))"))
         ended = true
         cut = true
     end

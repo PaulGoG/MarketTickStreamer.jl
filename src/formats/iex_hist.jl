@@ -69,7 +69,7 @@ function _iex_packets(f, io::IO; chunk::Integer = 8 << 20, name::AbstractString 
             pos = 1
         end
         if !ended
-            len, ended, cut = _fill!(io, buf, len)
+            len, ended, cut = _fill!(io, buf, len; name)
             cut && (truncated = true)
         end
         if container === :unknown
@@ -277,9 +277,14 @@ read the file twice. `each_page` and `page_rows` stream the prints as in
 segments with messages, message blocks, emitted prints, voided prints
 (Trade Breaks seen for the selected symbols, under `:keep`), sequence gaps
 (and segments whose payload ended before their message count) and duplicate
-segments, and whether the capture ended inside a record. Segments of an
-IEX-TP protocol other than TOPS 1.5, TOPS 1.6 and DEEP 1.0, or of a second
-protocol in one capture, are skipped and counted in a warning.
+segments, and whether the capture ends early: inside a record or a gzip
+member, or before the System Event "End of Messages" that closes every IEX
+session, so that a capture missing its last packets is flagged as well.
+Segments of an IEX-TP protocol other than TOPS 1.5, TOPS 1.6 and DEEP 1.0, or
+of a second protocol in one capture, are skipped and counted in a warning.
+
+A gzip capture whose compressed data is damaged (a corrupt block, a failed
+CRC-32 or length check) throws [`IntegrityError`](@ref).
 """
 function iex_hist_trades(
     path::AbstractString;
@@ -311,6 +316,7 @@ function iex_hist_trades(
     gaps = Ref(0)
     duplicates = Ref(0)
     other_protocol = Ref(0)
+    end_of_messages = Ref(false)        # System Event 'C' seen
 
     function on_message(buf::Vector{UInt8}, m::Int, len::Int)
         len >= 1 || return nothing
@@ -355,6 +361,11 @@ function iex_hist_trades(
             broken === :keep &&
                 (wanted === nothing || _iex_symbol(buf, m + 10) in wanted) &&
                 (n_broken[] += 1)
+        elseif t == UInt8('S')
+            # System Event (TOPS 1.6 and DEEP 1.0 specifications, p. 6): the
+            # event byte at offset 1; End of Messages ('C') is always the last
+            # message of a session.
+            len >= 2 && buf[m+1] == UInt8('C') && (end_of_messages[] = true)
         end
         return nothing
     end
@@ -418,7 +429,7 @@ function iex_hist_trades(
         broken = n_broken[],
         gaps = gaps[],
         duplicates = duplicates[],
-        truncated = scan.truncated,
+        truncated = scan.truncated || !end_of_messages[],
     )
 end
 

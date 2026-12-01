@@ -115,7 +115,7 @@ function _itch50_scan(f, io::IO; chunk::Integer = 8 << 20, name::AbstractString 
             pos = 1
         end
         if !ended
-            len, ended, cut = _fill!(io, buf, len)
+            len, ended, cut = _fill!(io, buf, len; name)
             cut && (truncated = true)
         end
         # Parse every complete message in buf[pos:len].
@@ -214,6 +214,10 @@ symbols found in the directory, and `truncated` whether the file ends before
 the System Event "End of Messages" that closes every trading day, so that a
 partial download is flagged whether it is cut inside a message or between
 two.
+
+A gzip file read to the end of a member that stops early is reported as
+`truncated`; a gzip file whose compressed data is damaged (a corrupt block, a
+failed CRC-32 or length check) throws [`IntegrityError`](@ref).
 """
 function itch50_trades(
     path::AbstractString,

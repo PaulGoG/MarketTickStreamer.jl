@@ -123,6 +123,12 @@
         write(gzcut, read(gz)[1:(end-12)])
         gc = itch50_trades(gzcut, date; broken = :keep)
         @test gc.truncated && gc.messages <= 25
+        # damaged gzip data is not a cut: a flipped byte fails the reader
+        gzbad = joinpath(dir, "bad.gz")
+        bad = read(gz)
+        bad[length(bad)÷2] ⊻= 0xff
+        write(gzbad, bad)
+        @test_throws IntegrityError itch50_trades(gzbad, date; broken = :keep)
         @test_throws ArgumentError itch50_trades(raw, date; broken = :void)
         @test_throws ArgumentError itch50_trades(raw, date; page_rows = 0)
         # Breaks of two symbols, one selected: the count follows the
@@ -245,6 +251,7 @@ end
         write(f, ng)
         r = iex_hist_trades(f; symbols = ["AAPL", "SPY"])
         @test r.feed == "TOPS1.6"
+        # The capture lacks the End of Messages event: it is reported incomplete.
         @test (
             r.packets,
             r.segments,
@@ -254,12 +261,25 @@ end
             r.gaps,
             r.duplicates,
             r.truncated,
-        ) == (6, 4, 8, 3, 1, 1, 1, false)
+        ) == (6, 4, 8, 3, 1, 1, 1, true)
         @test r.trades == [
             Trade("AAPL", t0 + 2, 0, 150.0, 100.0, "V", String[], "", 1),
             Trade("SPY", t0 + 6, 0, 400.0, 1000.0, "V", ["X"], "", 4),
             Trade("AAPL", t0 + 7, 0, 150.02, 50.0, "V", ["8"], "", 5),
         ]
+        # With the End of Messages event that closes every session, it is complete.
+        seg_end = segment(0x8003, 7, 11, [S('C', t0 + 9)])
+        fc = joinpath(dir, "complete.pcapng")
+        write(fc, vcat(ng, epb(frame(seg_end))))
+        rc = iex_hist_trades(fc; symbols = ["AAPL", "SPY"])
+        @test !rc.truncated && rc.trades == r.trades
+        @test (rc.packets, rc.segments, rc.messages) ==
+              (r.packets + 1, r.segments + 1, r.messages + 1)
+        # Another System Event at the end does not stand in for it.
+        seg_e = segment(0x8003, 7, 11, [S('E', t0 + 9)])
+        fe = joinpath(dir, "no_end.pcapng")
+        write(fe, vcat(ng, epb(frame(seg_e))))
+        @test iex_hist_trades(fe).truncated
         all_r = iex_hist_trades(f; tape = Dict("MSFT" => "C"))
         @test [t.id for t in all_r.trades] == [1, 3, 4, 5]
         @test all_r.trades[2] ==
@@ -323,6 +343,12 @@ end
             write(io, ng)
         end
         @test iex_hist_trades(gz; symbols = ["AAPL", "SPY"]).trades == r.trades
+        # damaged gzip data is not a cut: a flipped byte fails the reader
+        gzdamaged = joinpath(dir, "bad.pcap.gz")
+        damaged = read(gz)
+        damaged[length(damaged)÷2] ⊻= 0xff
+        write(gzdamaged, damaged)
+        @test_throws IntegrityError iex_hist_trades(gzdamaged)
         # pages
         pages = Vector{Trade}[]
         s = iex_hist_trades(f; page_rows = 3, each_page = p -> push!(pages, copy(p)))
@@ -441,8 +467,9 @@ end
         @test ("T" in t.conditions) == !(t.time_ns in regular)
         @test ("I" in t.conditions) == (t.size < 100)
     end
-    # Imported, the excerpt's sequence gaps mark the day, and a recompaction
-    # of the import's raw parts keeps the marker.
+    # Imported, the excerpt marks the day: it ends without the End of Messages
+    # event, which takes precedence over its sequence gaps as the reason, and
+    # a recompaction of the import's raw parts keeps the marker.
     mktempdir() do dir
         p = joinpath(dir, "c.toml")
         write(
@@ -458,9 +485,9 @@ end
         )
         @test length(files) == 1
         marker = only(files) * ".incomplete.toml"
-        @test occursin("4 sequence gaps", TOML.parsefile(marker)["reason"])
+        @test occursin("ends early", TOML.parsefile(marker)["reason"])
         compact_raw(cfg, filter(endswith(".jsonl"), readdir(cfg.raw_dir; join = true)))
-        @test occursin("4 sequence gaps", TOML.parsefile(marker)["reason"])
+        @test occursin("ends early", TOML.parsefile(marker)["reason"])
     end
     if sip === nothing
         @test_skip "local SIP reference not present"
