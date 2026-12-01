@@ -923,6 +923,64 @@ end
             n2 = isfile(sp * ".partial") ? filesize(sp * ".partial") : 0
             @test n2 == n1
             @test (n2 == 0 || read(sp * ".partial") == payload[1:n2]) && !isfile(sp)
+            # The same from a host that sends 4 KiB every 50 ms: what was
+            # received is in the file when the call returns, and nothing is
+            # written after it (an IOStream holds small writes back otherwise).
+            small_port = freeport(9003)
+            small_server = HTTP.serve!(
+                "127.0.0.1",
+                small_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                r = HTTP.header(http.message, "Range", "")
+                lo, hi = split(split(r, '=')[2], '-')
+                from, to = parse(Int, lo), min(parse(Int, hi), length(payload) - 1)
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(
+                    http,
+                    "Content-Range" => "bytes $from-$to/$(length(payload))",
+                )
+                HTTP.setheader(http, "Content-Length" => string(to - from + 1))
+                HTTP.startwrite(http)
+                try
+                    k = from
+                    while k <= to
+                        n = min(4096, to - k + 1)
+                        write(http, payload[(k+1):(k+n)])
+                        k += n
+                        sleep(0.05)
+                    end
+                catch e
+                    e isa Base.IOError || e isa EOFError || rethrow()
+                end
+            end
+            try
+                smp = joinpath(dir, "interrupted-small.bin")
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$small_port/f/small.gz",
+                    smp,
+                    MarketTickStreamer.RestPolicy(10, 5, 1);
+                    chunk_bytes = 1 << 20,
+                )
+                sleep(2.0)
+                schedule(caller, InterruptException(); error = true)
+                err = try
+                    fetch(caller)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa TaskFailedException &&
+                      err.task.exception isa InterruptException
+                n1 = isfile(smp * ".partial") ? filesize(smp * ".partial") : 0
+                sleep(1.5)
+                n2 = isfile(smp * ".partial") ? filesize(smp * ".partial") : 0
+                @test n1 > 0 && n2 == n1
+                @test read(smp * ".partial") == payload[1:n2] && !isfile(smp)
+            finally
+                close(small_server)
+            end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")

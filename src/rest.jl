@@ -203,20 +203,38 @@ _own_rng(policy::RestPolicy) = RestPolicy(
 
 # The file writes of a download attempt that its caller can stop: once
 # `stopped` is set, under `lock`, the attempt opens and writes nothing more.
+# A guard made by `_child` shares its parent's lock and is stopped with it as
+# well: each try of an attempt writes under one, stopped when the try ends, so
+# that a request left running after its try timed out writes nothing once the
+# next try has begun.
 struct _WriteGuard
     stopped::Threads.Atomic{Bool}
     lock::ReentrantLock
+    parent::Union{Nothing,_WriteGuard}
 end
-_WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock())
+_WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock(), nothing)
+_child(g::_WriteGuard) = _WriteGuard(Threads.Atomic{Bool}(false), g.lock, g)
 
-# `f()` under `guard`'s lock, unless the caller has stopped the attempt, which
-# then ends with an `InterruptException`. Without a guard, `f()`.
+_stopped(g::_WriteGuard) = g.stopped[] || (g.parent !== nothing && _stopped(g.parent))
+_stop!(g::_WriteGuard) = @lock g.lock (g.stopped[] = true)
+
+# `f()` under `guard`'s lock, unless the guard has been stopped, which ends the
+# attempt with an `InterruptException`. Without a guard, `f()`.
 _guarded(f, ::Nothing) = f()
 function _guarded(f, guard::_WriteGuard)
     @lock guard.lock begin
-        guard.stopped[] && throw(InterruptException())
+        _stopped(guard) && throw(InterruptException())
         f()
     end
+end
+
+# `write` then `flush`: the bytes reach the file before the guard's lock is
+# released. An `IOStream` holds up to 32 KiB of small writes back, and its close
+# would write them after a stop.
+function _write_through(io::IO, data)
+    n = write(io, data)
+    flush(io)
+    return n
 end
 
 # `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
@@ -229,15 +247,16 @@ function _open_guarded(f, path::AbstractString, mode::AbstractString, guard)
     end
 end
 
-# Wait for `attempt`, whose failure is thrown as raised. An interrupt that
-# lands in the wait stops the attempt's writes, after one in progress, and is
-# thrown at once; the attempt's request ends on its own.
+# Wait for `attempt`, whose failure is thrown as raised. Whatever ends the
+# wait otherwise, an interrupt in the caller or a failure of the attempt, the
+# attempt's writes stop, after one in progress; an interrupt is thrown at once,
+# and the attempt's request ends on its own.
 function _await_attempt(attempt::Task, guard::_WriteGuard)
     try
         wait(attempt)
     catch e
+        _stop!(guard)
         e isa TaskFailedException && e.task === attempt && throw(attempt.exception)
-        @lock guard.lock (guard.stopped[] = true)
         rethrow()
     end
     return nothing
@@ -292,10 +311,11 @@ function _download_resumable(
         end
         done = false
         guard = _WriteGuard()
+        apolicy = _own_rng(policy)        # drawn here, before the attempt runs
         # The offset is read inside the retry: a request that failed mid-body
         # has already appended what it received, and the next attempt must
         # continue from there, not from where the failed one started.
-        attempt = Threads.@spawn _with_retry(_own_rng(policy)) do
+        attempt = Threads.@spawn _with_retry(apolicy) do
             have = isfile(tmp) ? filesize(tmp) : Int64(0)
             # Each attempt judges its own response: what an earlier one
             # concluded before its connection failed does not carry over.
@@ -304,48 +324,57 @@ function _download_resumable(
             bad_start = nothing         # where a 206 started, when not at `have`
             bad_status = 0
             bad_message = Ref{Any}(nothing)
-            HTTP.open(
-                "GET",
-                url,
-                ["Range" => "bytes=$(have)-$(have + chunk_bytes - 1)"];
-                retry = false,
-                status_exception = false,
-                readtimeout = _chunk_timeout(policy, chunk_bytes),
-                connect_timeout = policy.connect_timeout_s,
-            ) do http
-                HTTP.startread(http)
-                st = http.message.status
-                # Only a response that carries the file describes it (a 416 on
-                # a complete partial carries no checksum header).
-                st in (200, 206) && (
-                    resp_headers =
-                        [String(k) => String(v) for (k, v) in http.message.headers]
-                )
-                if st == 404
-                    found = false
-                    done = true
-                elseif st == 206
-                    range = HTTP.header(http.message, "Content-Range", "")
-                    start = _content_range_start(range)
-                    if start != have
-                        bad_start = start           # raised outside the handler: not a transport error
-                    else
-                        total = _content_range_total(range)
-                        _open_guarded(tmp, "a", guard) do f
-                            _paced_copy!(f, http, policy.max_download_rate; guard)
+            # This try writes under a guard of its own, stopped when the try
+            # ends: a request left running after it timed out writes nothing
+            # once the next try has begun.
+            tguard = _child(guard)
+            try
+                HTTP.open(
+                    "GET",
+                    url,
+                    ["Range" => "bytes=$(have)-$(have + chunk_bytes - 1)"];
+                    retry = false,
+                    status_exception = false,
+                    readtimeout = _chunk_timeout(policy, chunk_bytes),
+                    connect_timeout = policy.connect_timeout_s,
+                ) do http
+                    HTTP.startread(http)
+                    st = http.message.status
+                    # Only a response that carries the file describes it (a 416 on
+                    # a complete partial carries no checksum header).
+                    st in (200, 206) && (
+                        resp_headers = [
+                            String(k) => String(v) for (k, v) in http.message.headers
+                        ]
+                    )
+                    if st == 404
+                        found = false
+                        done = true
+                    elseif st == 206
+                        range = HTTP.header(http.message, "Content-Range", "")
+                        start = _content_range_start(range)
+                        if start != have
+                            bad_start = start           # raised outside the handler: not a transport error
+                        else
+                            total = _content_range_total(range)
+                            _open_guarded(tmp, "a", tguard) do f
+                                _paced_copy!(f, http, policy.max_download_rate; guard = tguard)
+                            end
                         end
+                    elseif st == 200                 # the range was ignored: the whole body
+                        _open_guarded(tmp, "w", tguard) do f
+                            _paced_copy!(f, http, policy.max_download_rate; guard = tguard)
+                        end
+                        done = true
+                    elseif st == 416                 # nothing past `have`: complete
+                        done = true
+                    else
+                        bad_status = st             # raised outside the handler, see below
+                        bad_message[] = http.message
                     end
-                elseif st == 200                    # the range was ignored: the whole body
-                    _open_guarded(tmp, "w", guard) do f
-                        _paced_copy!(f, http, policy.max_download_rate; guard)
-                    end
-                    done = true
-                elseif st == 416                    # nothing past `have`: complete
-                    done = true
-                else
-                    bad_status = st             # raised outside the handler, see below
-                    bad_message[] = http.message
                 end
+            finally
+                _stop!(tguard)
             end
             # Raised here and not inside the handler: an exception thrown there
             # arrives wrapped as a transport failure and would be retried on
@@ -560,8 +589,8 @@ _chunk_timeout(
 # measured from the start of the request: whenever the bytes received run
 # ahead of that schedule the reader sleeps, and TCP flow control holds the
 # sender back. Pacing per request means a stall or a retry backoff earns no
-# burst afterwards. Under a `guard`, each write is made under its lock and none
-# once the caller has stopped the attempt.
+# burst afterwards. Under a `guard`, each write reaches the file under its lock,
+# and none is made once the guard is stopped.
 function _paced_copy!(
     io::IO,
     http,
@@ -572,7 +601,9 @@ function _paced_copy!(
     n = 0
     while !eof(http)
         data = readavailable(http)
-        n += _guarded(() -> write(io, data), guard)
+        n +=
+            guard === nothing ? write(io, data) :
+            _guarded(() -> _write_through(io, data), guard)
         if isfinite(rate)
             ahead = n / rate - (time() - t0)
             ahead > 0 && sleep(ahead)
