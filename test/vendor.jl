@@ -489,6 +489,25 @@ end
         compact_raw(cfg, filter(endswith(".jsonl"), readdir(cfg.raw_dir; join = true)))
         @test occursin("ends early", TOML.parsefile(marker)["reason"])
     end
+    # Sequence gaps alone mark a day, at the import and at a recompaction;
+    # a file that ends early takes precedence as the reason.
+    @test MarketTickStreamer._import_marked((; truncated = false, gaps = 4))(
+        "AAPL",
+        Date(2025, 12, 9),
+    ) == "the capture has 4 sequence gaps"
+    @test MarketTickStreamer._import_marked((; truncated = true, gaps = 4))(
+        "AAPL",
+        Date(2025, 12, 9),
+    ) == "the vendor file ends early"
+    mktempdir() do dir
+        sidecar = joinpath(dir, "s1.meta.toml")
+        write(
+            sidecar,
+            "[session]\nstatus = \"completed\"\n[session.source]\ntruncated = false\ngaps = 4\n",
+        )
+        @test MarketTickStreamer._incomplete_reason(sidecar, "s1") ==
+              "session s1 read a capture with 4 sequence gaps"
+    end
     if sip === nothing
         @test_skip "local SIP reference not present"
     else
@@ -807,6 +826,38 @@ end
             )
             @test read(joinpath(dir, "capped-parallel.bin")) == payload
             @test t >= length(payload) / 4e6
+            # An interrupt in the caller's wait ends a parallel transfer at
+            # once: the first chunk alone takes about 5 s at 200 kB/s, the
+            # parallel phase about 10 s, and the interrupt comes at 7 s. What
+            # was appended is a prefix of the file, whole chunks only.
+            slow = MarketTickStreamer.RestPolicy(
+                10,
+                5,
+                1;
+                max_download_rate = 2e5,
+                download_connections = 2,
+            )
+            ip = joinpath(dir, "interrupted.bin")
+            caller = @async MarketTickStreamer._download_resumable(
+                url,
+                ip,
+                slow;
+                chunk_bytes = 1 << 20,
+            )
+            sleep(7.0)
+            schedule(caller, InterruptException(); error = true)
+            t = @elapsed err = try
+                fetch(caller)
+                nothing
+            catch e
+                e
+            end
+            @test err isa TaskFailedException && err.task.exception isa InterruptException
+            @test t < 2.0
+            kept = isfile(ip * ".partial") ? read(ip * ".partial") : UInt8[]
+            @test length(kept) % (1 << 20) == 0 &&
+                  kept == payload[1:length(kept)] &&
+                  !isfile(ip)
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")
