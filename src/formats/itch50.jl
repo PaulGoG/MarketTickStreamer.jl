@@ -216,10 +216,11 @@ partial download is flagged whether it is cut inside a message or between
 two.
 
 A gzip file read to the end of a member that stops early is reported as
-`truncated`, as is damage that makes the data appear to end early; a gzip file
-with damage zlib detects (a corrupt block, a failed CRC-32 or length check),
-or with bytes after the end of its gzip data, which gzip itself ignores with a
-warning, throws [`IntegrityError`](@ref).
+`truncated`, as are damage that makes the data appear to end early and a
+single stray byte after the gzip data; a gzip file with damage zlib detects (a
+corrupt block, a failed CRC-32 or length check), or with more than one byte
+after the end of its gzip data, which gzip itself ignores with a warning,
+throws [`IntegrityError`](@ref).
 """
 function itch50_trades(
     path::AbstractString,

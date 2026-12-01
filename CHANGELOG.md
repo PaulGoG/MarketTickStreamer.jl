@@ -24,9 +24,10 @@ Notable changes to MarketTickStreamer.jl. The format follows
   last waited there, and the requests, with the tasks HTTP.jl makes for each,
   ran on the caller's thread, the first thread for a script. Requests now run
   in the default pool, as the session lock's refresh does since 2.3.1, and
-  Ctrl-C ends the transfer at once; a request still running writes nothing
-  more to the partial file and ends on its own. Each connection draws its
-  retry jitter from a generator of its own.
+  with an interactive thread (Julia's default) Ctrl-C ends the transfer at
+  once; a request still running, after an interrupt or after its try timed
+  out, writes nothing more to the partial file and ends on its own. Each
+  connection draws its retry jitter from a generator of its own.
 - An IEX TOPS 1.6 or DEEP capture without the System Event "End of Messages",
   which those protocols send as the last message of every session, was
   reported whole when it ended at a record boundary, as an uncompressed
@@ -40,9 +41,10 @@ Notable changes to MarketTickStreamer.jl. The format follows
   short: the reader returned what it had decoded up to the damage, or the
   whole file when only the checksum failed, and an import filed the day as
   merely incomplete. Both readers now throw `IntegrityError`, as they do for
-  bytes after the end of the gzip data, which gzip itself ignores with a
-  warning. A gzip member that ends early is still read to the cut and
-  reported `truncated`, as is damage that makes the data appear to end early.
+  more than one byte after the end of the gzip data, which gzip itself
+  ignores with a warning. A gzip member that ends early is still read to the
+  cut and reported `truncated`, as are damage that makes the data appear to
+  end early and a single stray byte.
 - A capture whose sink failed after an interrupt had reached the capture
   itself, in the first moments of its shutdown, was recorded `interrupted`,
   and the sink's error was not logged. It is recorded `failed`, the error

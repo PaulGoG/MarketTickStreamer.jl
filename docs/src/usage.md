@@ -270,9 +270,9 @@ table records the file's name, size and SHA-256, the format, and the
 reader's statistics (messages, prints, broken, sequence gaps, and whether
 the file ends early: inside a record or a gzip member, or before the End of
 Messages event that closes every day, which a TOPS 1.5 capture does not carry).
-A gzip file with damage zlib detects, or with bytes after its gzip data, fails
-the import with `IntegrityError`. `keep_raw = false` drops the day's NDJSON copy
-after compaction, the vendor file being the record.
+A gzip file with damage zlib detects, or with more than one byte after its
+gzip data, fails the import with `IntegrityError`. `keep_raw = false` drops
+the day's NDJSON copy after compaction, the vendor file being the record.
 
 The processed tree is keyed by symbol and day with no source dimension, so
 an imported day is filed exactly where a capture of that day would be. Give
