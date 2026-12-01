@@ -216,10 +216,17 @@ _WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock(), nothin
 _child(g::_WriteGuard) = _WriteGuard(Threads.Atomic{Bool}(false), g.lock, g)
 
 _stopped(g::_WriteGuard) = g.stopped[] || (g.parent !== nothing && _stopped(g.parent))
-_stop!(g::_WriteGuard) = @lock g.lock (g.stopped[] = true)
+# The flag is set before the lock is taken: a second interrupt while the lock is
+# awaited leaves it set. Taking the lock then waits for a write in progress.
+function _stop!(g::_WriteGuard)
+    g.stopped[] = true
+    @lock g.lock nothing
+    return nothing
+end
 
-# `f()` under `guard`'s lock, unless the guard has been stopped, which ends the
-# attempt with an `InterruptException`. Without a guard, `f()`.
+# `f()` under `guard`'s lock, unless the guard has been stopped: then the
+# request writing under it ends with an `InterruptException`. Without a guard,
+# `f()`.
 _guarded(f, ::Nothing) = f()
 function _guarded(f, guard::_WriteGuard)
     @lock guard.lock begin
@@ -278,8 +285,9 @@ end
 # Each request runs in a task of the default pool, and HTTP.jl's tasks for it
 # with it: on the caller's thread, the first thread for a script, an interrupt
 # landed in one of them and was lost, or held until the chunk had arrived. An
-# interrupt in the caller's wait stops the attempt's writes to `<path>.partial`
-# and is thrown at once.
+# interrupt in the caller's wait is thrown at once; it, a failure of the attempt
+# and the end of each try stop the writes to `<path>.partial` of the requests
+# they leave running.
 function _download_resumable(
     url::AbstractString,
     path::AbstractString,

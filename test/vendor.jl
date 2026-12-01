@@ -386,6 +386,21 @@ end
             e
         end
         @test err isa IntegrityError && occursin("corrupt gzip data", err.msg)
+        # One stray byte, or the start of another zlib header, reads as a cut;
+        # two zero bytes are refused.
+        for (tail, cut) in (([0x00], true), ([0x78, 0x9c], true), ([0x00, 0x00], false))
+            write(gztail, vcat(read(gz), tail))
+            got = try
+                iex_hist_trades(gztail)
+            catch e
+                e
+            end
+            if cut
+                @test got isa NamedTuple && got.truncated
+            else
+                @test got isa IntegrityError && occursin("corrupt gzip data", got.msg)
+            end
+        end
         # pages
         pages = Vector{Trade}[]
         s = iex_hist_trades(f; page_rows = 3, each_page = p -> push!(pages, copy(p)))
@@ -963,7 +978,11 @@ end
                     MarketTickStreamer.RestPolicy(10, 5, 1);
                     chunk_bytes = 1 << 20,
                 )
-                sleep(2.0)
+                # interrupted once 40 kB have arrived, however long that takes
+                timedwait(
+                    () -> isfile(smp * ".partial") && filesize(smp * ".partial") >= 40_000,
+                    30.0,
+                )
                 schedule(caller, InterruptException(); error = true)
                 err = try
                     fetch(caller)
@@ -981,6 +1000,42 @@ end
             finally
                 close(small_server)
             end
+            # The write guard of a download attempt: a stop of the guard or of its
+            # parent refuses every later write; a stop waits for the lock but takes
+            # effect before it, so an interrupt during that wait leaves it in force.
+            g = MarketTickStreamer._WriteGuard()
+            c = MarketTickStreamer._child(g)
+            @test MarketTickStreamer._guarded(() -> 1, c) == 1
+            MarketTickStreamer._stop!(g)
+            @test MarketTickStreamer._stopped(c)
+            @test_throws InterruptException MarketTickStreamer._guarded(() -> 1, c)
+            g = MarketTickStreamer._WriteGuard()
+            c = MarketTickStreamer._child(g)
+            MarketTickStreamer._stop!(c)
+            @test !MarketTickStreamer._stopped(g) && MarketTickStreamer._stopped(c)
+            @test MarketTickStreamer._guarded(() -> 2, MarketTickStreamer._child(g)) == 2
+            g = MarketTickStreamer._WriteGuard()
+            held = Base.Event()
+            release = Base.Event()
+            holder = Threads.@spawn lock(g.lock) do
+                notify(held)
+                wait(release)
+            end
+            wait(held)
+            stopper = @async MarketTickStreamer._stop!(g)
+            sleep(0.2)
+            schedule(stopper, InterruptException(); error = true)
+            @test (
+                try
+                    wait(stopper)
+                    false
+                catch e
+                    e isa TaskFailedException && e.task.exception isa InterruptException
+                end
+            )
+            @test MarketTickStreamer._stopped(g)
+            notify(release)
+            wait(holder)
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")
