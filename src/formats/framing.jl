@@ -14,9 +14,11 @@ function _open_day_file(path::AbstractString)
     return magic == UInt8[0x1f, 0x8b] ? GzipDecompressorStream(io) : io
 end
 
-# The message CodecZlib gives a gzip member that ends early, the shape of a
-# partial download. Damage to the compressed data (a corrupt block, a failed
-# CRC-32 or length check) comes with zlib's own message instead.
+# The message CodecZlib (from 0.7.7) gives a gzip member that ends early, the
+# shape of a partial download, and damage that makes the data appear to end
+# early. Damage zlib detects otherwise (a corrupt block, a failed CRC-32 or
+# length check) comes with zlib's own message, as do bytes after the end of the
+# gzip data, which gzip itself ignores with a warning.
 const GZIP_CUT_MESSAGE = "the compressed stream may be truncated"
 
 # Fill `buf[len+1:end]` from `io`. Returns `(len, ended, cut)`: `ended` when

@@ -11,6 +11,9 @@
 
 const IEX_PROTOCOLS =
     Dict{UInt16,String}(0x8002 => "TOPS1.5", 0x8003 => "TOPS1.6", 0x8004 => "DEEP1.0")
+# The protocols whose every session ends with the System Event End of Messages
+# (TOPS 1.6, DEEP 1.0); TOPS 1.5 has no System Event message.
+const IEX_END_OF_MESSAGES = (0x8003, 0x8004)
 # Sale-condition flag bits of a Trade Report, named as IEX names them, with
 # the letters the consolidated tape uses for the same conditions.
 const IEX_FLAGS = ((0x80, "F"), (0x40, "T"), (0x20, "I"), (0x10, "8"), (0x08, "X"))
@@ -278,13 +281,16 @@ segments with messages, message blocks, emitted prints, voided prints
 (Trade Breaks seen for the selected symbols, under `:keep`), sequence gaps
 (and segments whose payload ended before their message count) and duplicate
 segments, and whether the capture ends early: inside a record or a gzip
-member, or before the System Event "End of Messages" that closes every IEX
-session, so that a capture missing its last packets is flagged as well.
+member, or, for TOPS 1.6 and DEEP, before the System Event "End of Messages"
+that closes each of its sessions, so that a capture missing its last packets
+is flagged as well (TOPS 1.5 has no System Event).
 Segments of an IEX-TP protocol other than TOPS 1.5, TOPS 1.6 and DEEP 1.0, or
 of a second protocol in one capture, are skipped and counted in a warning.
 
-A gzip capture whose compressed data is damaged (a corrupt block, a failed
-CRC-32 or length check) throws [`IntegrityError`](@ref).
+A gzip capture with damage zlib detects (a corrupt block, a failed CRC-32 or
+length check), or with bytes after the end of its gzip data, which gzip itself
+ignores with a warning, throws [`IntegrityError`](@ref); damage that makes the
+data appear to end early reads as a cut.
 """
 function iex_hist_trades(
     path::AbstractString;
@@ -316,7 +322,8 @@ function iex_hist_trades(
     gaps = Ref(0)
     duplicates = Ref(0)
     other_protocol = Ref(0)
-    end_of_messages = Ref(false)        # System Event 'C' seen
+    ended = Set{UInt32}()               # sessions whose End of Messages was seen
+    current = Ref(UInt32(0))            # session of the segment being read
 
     function on_message(buf::Vector{UInt8}, m::Int, len::Int)
         len >= 1 || return nothing
@@ -362,10 +369,10 @@ function iex_hist_trades(
                 (wanted === nothing || _iex_symbol(buf, m + 10) in wanted) &&
                 (n_broken[] += 1)
         elseif t == UInt8('S')
-            # System Event (TOPS 1.6 and DEEP 1.0 specifications, p. 6): the
-            # event byte at offset 1; End of Messages ('C') is always the last
+            # System Event (IEX TOPS v1.66 and DEEP v1.08 specifications, p. 7):
+            # the event byte at offset 1; End of Messages ('C') is always the last
             # message of a session.
-            len >= 2 && buf[m+1] == UInt8('C') && (end_of_messages[] = true)
+            len >= 2 && buf[m+1] == UInt8('C') && push!(ended, current[])
         end
         return nothing
     end
@@ -404,6 +411,7 @@ function iex_hist_trades(
             end
             next_seq[session] = got + n_messages
             segments[] += 1
+            current[] = session
             k = _iex_blocks(on_message, buf, s, seglen, n_messages)
             messages[] += k
             # A payload that ends before its message count is a loss inside the
@@ -415,6 +423,9 @@ function iex_hist_trades(
         close(io)
     end
 
+    # A TOPS 1.6 or DEEP capture is whole only if each session it holds ended
+    # with End of Messages; a TOPS 1.5 capture has none to give.
+    unended = feed_id[] in IEX_END_OF_MESSAGES && !all(in(ended), keys(next_seq))
     _hand_over!(pages)
     feed = feed_id[] == 0x0000 ? "" : IEX_PROTOCOLS[feed_id[]]
     skipped = other_protocol[]
@@ -429,7 +440,7 @@ function iex_hist_trades(
         broken = n_broken[],
         gaps = gaps[],
         duplicates = duplicates[],
-        truncated = scan.truncated || !end_of_messages[],
+        truncated = scan.truncated || unended,
     )
 end
 

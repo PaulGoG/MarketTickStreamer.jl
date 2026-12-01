@@ -128,7 +128,13 @@
         bad = read(gz)
         bad[length(bad)÷2] ⊻= 0xff
         write(gzbad, bad)
-        @test_throws IntegrityError itch50_trades(gzbad, date; broken = :keep)
+        err = try
+            itch50_trades(gzbad, date; broken = :keep)
+            nothing
+        catch e
+            e
+        end
+        @test err isa IntegrityError && occursin("corrupt gzip data", err.msg)
         @test_throws ArgumentError itch50_trades(raw, date; broken = :void)
         @test_throws ArgumentError itch50_trades(raw, date; page_rows = 0)
         # Breaks of two symbols, one selected: the count follows the
@@ -280,6 +286,19 @@ end
         fe = joinpath(dir, "no_end.pcapng")
         write(fe, vcat(ng, epb(frame(seg_e))))
         @test iex_hist_trades(fe).truncated
+        # Every session must end with it: a second session without the event
+        # leaves the capture incomplete, with it the capture is whole.
+        seg_s8 = segment(0x8003, 8, 1, [T("AAPL", 0x00, t0 + 10, 100, 1_500_000, 6)])
+        seg_s8_end = segment(0x8003, 8, 2, [S('C', t0 + 11)])
+        f8 = joinpath(dir, "two_sessions.pcapng")
+        write(f8, vcat(ng, epb(frame(seg_end)), epb(frame(seg_s8))))
+        @test iex_hist_trades(f8).truncated
+        f8c = joinpath(dir, "two_sessions_complete.pcapng")
+        write(
+            f8c,
+            vcat(ng, epb(frame(seg_end)), epb(frame(seg_s8)), epb(frame(seg_s8_end))),
+        )
+        @test !iex_hist_trades(f8c).truncated
         all_r = iex_hist_trades(f; tape = Dict("MSFT" => "C"))
         @test [t.id for t in all_r.trades] == [1, 3, 4, 5]
         @test all_r.trades[2] ==
@@ -310,6 +329,7 @@ end
         )
         got3 = @test_logs (:warn, r"another protocol") iex_hist_trades(f3)
         @test got3.prints == 0 && got3.feed == ""
+        @test !got3.truncated
         # A segment whose payload ends before its message count: the missing
         # message is counted as a gap, though the sequence numbers agree.
         short = segment(0x8003, 7, 1, [T("AAPL", 0, t0, 100, 1_000_000, 1)])
@@ -348,7 +368,24 @@ end
         damaged = read(gz)
         damaged[length(damaged)÷2] ⊻= 0xff
         write(gzdamaged, damaged)
-        @test_throws IntegrityError iex_hist_trades(gzdamaged)
+        err = try
+            iex_hist_trades(gzdamaged)
+            nothing
+        catch e
+            e
+        end
+        @test err isa IntegrityError && occursin("corrupt gzip data", err.msg)
+        # bytes after the end of the gzip data, which gzip ignores with a
+        # warning, are refused as well
+        gztail = joinpath(dir, "tail.pcap.gz")
+        write(gztail, vcat(read(gz), zeros(UInt8, 4)))
+        err = try
+            iex_hist_trades(gztail)
+            nothing
+        catch e
+            e
+        end
+        @test err isa IntegrityError && occursin("corrupt gzip data", err.msg)
         # pages
         pages = Vector{Trade}[]
         s = iex_hist_trades(f; page_rows = 3, each_page = p -> push!(pages, copy(p)))
@@ -374,6 +411,7 @@ end
         write(p, classic)
         c15 = iex_hist_trades(p)
         @test c15.feed == "TOPS1.5" && c15.packets == 2 && c15.segments == 1
+        @test !c15.truncated                # TOPS 1.5 has no End of Messages to wait for
         @test c15.trades ==
               [Trade("ZIEXT", t0, 0, 99.05, 100.0, "V", String[], "", 429_974)]
         # the TOPS specification's own Trade Report example, byte for byte
