@@ -6,6 +6,46 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Added
+- `DEFAULT_CONFIG` and `BYTES_PER_PRINT` are declared `public`. The README
+  and the manual already named both; they are now covered by the versioning
+  policy, still reached qualified.
+- `load_config` warns when `backfill.end_date` lies past the time-zone rules
+  TimeZones.jl tabulates for the exchange's zone (for New York, through
+  2037): the request window of a later day cannot be built, and such a
+  backfill failed with `UnhandledTimeError` only when it reached that day. The
+  configuration still loads.
+
+### Fixed
+- Ctrl-C did not reliably reach a vendor download on several connections
+  (`rest.download_connections > 1`: a backfill from bulk files, the ITCH and
+  IEX fetchers). Julia throws an interrupt in the task that last waited on its
+  first thread, and the connections, with the HTTP.jl tasks each of them
+  made, waited on the caller's thread, the first thread for a script. An
+  interrupt that landed in one of them was lost, or held until the chunk in
+  flight had arrived: measured on a slow server, the first Ctrl-C was lost in
+  both runs, and one transfer ended only 25 s after it. The connections now
+  run in the default pool, as the session lock's refresh does since 2.3.1,
+  and Ctrl-C ends the transfer at once; chunks in flight finish on their own,
+  as before.
+- An IEX capture without the System Event "End of Messages", which the TOPS
+  and DEEP specifications send as the last message of every session, was
+  reported whole when it ended at a record boundary, as an uncompressed
+  capture missing its last packets does. `iex_hist_trades` now reports it
+  `truncated`, as `itch50_trades` has done for its own End of Messages since
+  2.1.0, and an import marks its days `<file>.incomplete.toml`. A published
+  HIST file carries the event.
+- Damaged gzip data in an ITCH or IEX file, a corrupt block or a failed CRC-32
+  or length check, was read as a file cut short: the reader returned what it
+  had decoded up to the damage, or the whole file when only the checksum
+  failed, and an import filed the day as merely incomplete. Both readers now
+  throw `IntegrityError`. A gzip member that ends early is still read to the
+  cut and reported `truncated`.
+- A capture whose sink failed after an interrupt had reached the capture
+  itself, in the first moments of its shutdown, was recorded `interrupted`
+  and the sink's error was not logged. It is recorded `failed`, and the error
+  is logged as the sink's end.
+
 ## [2.3.1] - 2026-11-29
 
 Corrections to the shutdown of a capture and to the overview figure. Ctrl-C,
