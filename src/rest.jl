@@ -323,6 +323,12 @@ end
 # out evenly. The first failure (after the policy's retries) ends the
 # transfer and is rethrown; requests in flight finish on their own.
 # `progress` is called with the length of `tmp` after each append.
+#
+# The connections run in the default pool. Julia throws an interrupt in the
+# task that last waited on its first thread, and connections there, with the
+# HTTP.jl tasks each of them makes, would take a Ctrl-C meant for a caller on
+# that thread: it was lost, or held until the chunk in flight had arrived.
+# Here only the caller waits on it.
 function _download_parallel!(
     url::AbstractString,
     tmp::AbstractString,
@@ -336,51 +342,64 @@ function _download_parallel!(
     rate = policy.max_download_rate / n
     starts = have:chunk_bytes:(total-1)
     window = 2n
+    # The shared state below changes only under `cond`'s lock.
+    cond = Threads.Condition()
     fetched = Dict{Int,Vector{UInt8}}()
     next = Ref(1)                       # the next chunk to claim
     written = Ref(0)                    # chunks appended to `tmp`
     failure = Ref{Any}(nothing)         # the first error, rethrown below
-    cond = Condition()
-    # Every task runs on the caller's thread (`@async`), so the shared state
-    # changes only between yields.
     function connection()
         try
-            while failure[] === nothing && next[] <= length(starts)
-                k = next[]
-                next[] += 1
-                while k - written[] > window && failure[] === nothing
-                    wait(cond)
+            while true
+                k = 0
+                @lock cond begin
+                    (failure[] === nothing && next[] <= length(starts)) || break
+                    k = next[]
+                    next[] += 1
+                    while k - written[] > window && failure[] === nothing
+                        wait(cond)
+                    end
+                    failure[] === nothing || break
                 end
-                failure[] === nothing || break
                 a = starts[k]
-                fetched[k] =
-                    _fetch_range(url, a, min(a + chunk_bytes, total) - 1, policy, rate)
-                notify(cond)
+                chunk = _fetch_range(url, a, min(a + chunk_bytes, total) - 1, policy, rate)
+                @lock cond begin
+                    fetched[k] = chunk
+                    notify(cond)
+                end
             end
         catch e
-            failure[] === nothing && (failure[] = e)
-            notify(cond)
+            @lock cond begin
+                failure[] === nothing && (failure[] = e)
+                notify(cond)
+            end
         end
         return nothing
     end
     for _ in 1:min(n, length(starts))
-        @async connection()
+        Threads.@spawn connection()
     end
     try
         for k in eachindex(starts)
-            while !haskey(fetched, k)
-                failure[] === nothing || throw(failure[])
-                wait(cond)
+            chunk = @lock cond begin
+                while !haskey(fetched, k)
+                    failure[] === nothing || throw(failure[])
+                    wait(cond)
+                end
+                pop!(fetched, k)
             end
-            chunk = pop!(fetched, k)
             open(f -> write(f, chunk), tmp, "a")
-            written[] = k
-            notify(cond)
+            @lock cond begin
+                written[] = k
+                notify(cond)
+            end
             progress(starts[k] + length(chunk))
         end
     catch e
-        failure[] === nothing && (failure[] = e)
-        notify(cond)
+        @lock cond begin
+            failure[] === nothing && (failure[] = e)
+            notify(cond)
+        end
         rethrow()
     end
     return nothing
