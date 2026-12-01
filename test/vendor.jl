@@ -826,10 +826,11 @@ end
             )
             @test read(joinpath(dir, "capped-parallel.bin")) == payload
             @test t >= length(payload) / 4e6
-            # An interrupt in the caller's wait ends a parallel transfer at
-            # once: the first chunk alone takes about 5 s at 200 kB/s, the
-            # parallel phase about 10 s, and the interrupt comes at 7 s. What
-            # was appended is a prefix of the file, whole chunks only.
+            # An interrupt in the caller's wait ends a transfer on two
+            # connections at once, whether it lands in the first chunk (about
+            # 5 s at 200 kB/s) or in the parallel phase, and nothing is written
+            # after the call has returned: the partial file is a prefix of the
+            # file, whole chunks only once the parallel phase has begun.
             slow = MarketTickStreamer.RestPolicy(
                 10,
                 5,
@@ -855,9 +856,35 @@ end
             @test err isa TaskFailedException && err.task.exception isa InterruptException
             @test t < 2.0
             kept = isfile(ip * ".partial") ? read(ip * ".partial") : UInt8[]
-            @test length(kept) % (1 << 20) == 0 &&
-                  kept == payload[1:length(kept)] &&
-                  !isfile(ip)
+            @test kept == payload[1:length(kept)] && !isfile(ip)
+            @test length(kept) < 1 << 20 || length(kept) % (1 << 20) == 0
+            sleep(1.5)
+            @test (isfile(ip * ".partial") ? filesize(ip * ".partial") : 0) == length(kept)
+            # The same on one connection, in the first chunk: the request left
+            # running writes nothing more once the call has returned.
+            seq = MarketTickStreamer.RestPolicy(10, 5, 1; max_download_rate = 2e5)
+            sp = joinpath(dir, "interrupted-seq.bin")
+            caller = @async MarketTickStreamer._download_resumable(
+                url,
+                sp,
+                seq;
+                chunk_bytes = 1 << 20,
+            )
+            sleep(2.0)
+            schedule(caller, InterruptException(); error = true)
+            t = @elapsed err = try
+                fetch(caller)
+                nothing
+            catch e
+                e
+            end
+            @test err isa TaskFailedException && err.task.exception isa InterruptException
+            @test t < 2.0
+            n1 = isfile(sp * ".partial") ? filesize(sp * ".partial") : 0
+            sleep(1.5)
+            n2 = isfile(sp * ".partial") ? filesize(sp * ".partial") : 0
+            @test n2 == n1
+            @test (n2 == 0 || read(sp * ".partial") == payload[1:n2]) && !isfile(sp)
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")

@@ -189,6 +189,60 @@ function _request_with_retry(
     end::HTTP.Response
 end
 
+# `policy` with a generator of its own, seeded from `policy`'s: a task that
+# sends requests while others do draws its backoff jitter from it, a `Xoshiro`
+# not being safe to share between threads.
+_own_rng(policy::RestPolicy) = RestPolicy(
+    policy.request_timeout_s,
+    policy.connect_timeout_s,
+    policy.max_retries;
+    rng = Xoshiro(rand(policy.rng, UInt64)),
+    max_download_rate = policy.max_download_rate,
+    download_connections = policy.download_connections,
+)
+
+# The file writes of a download attempt that its caller can stop: once
+# `stopped` is set, under `lock`, the attempt opens and writes nothing more.
+struct _WriteGuard
+    stopped::Threads.Atomic{Bool}
+    lock::ReentrantLock
+end
+_WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock())
+
+# `f()` under `guard`'s lock, unless the caller has stopped the attempt, which
+# then ends with an `InterruptException`. Without a guard, `f()`.
+_guarded(f, ::Nothing) = f()
+function _guarded(f, guard::_WriteGuard)
+    @lock guard.lock begin
+        guard.stopped[] && throw(InterruptException())
+        f()
+    end
+end
+
+# `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
+function _open_guarded(f, path::AbstractString, mode::AbstractString, guard)
+    io = _guarded(() -> open(path, mode), guard)
+    try
+        return f(io)
+    finally
+        close(io)
+    end
+end
+
+# Wait for `attempt`, whose failure is thrown as raised. An interrupt that
+# lands in the wait stops the attempt's writes, after one in progress, and is
+# thrown at once; the attempt's request ends on its own.
+function _await_attempt(attempt::Task, guard::_WriteGuard)
+    try
+        wait(attempt)
+    catch e
+        e isa TaskFailedException && e.task === attempt && throw(attempt.exception)
+        @lock guard.lock (guard.stopped[] = true)
+        rethrow()
+    end
+    return nothing
+end
+
 # Fetch `url` into `path` in bounded Range requests of `chunk_bytes`, resuming
 # a `<path>.partial` left by an earlier attempt. HTTP.jl's read timeout bounds
 # a whole request, so one request per chunk keeps a transfer of hours inside
@@ -202,6 +256,11 @@ end
 # logged every `progress_s` seconds.
 # Returns `(; found, headers)`, the headers of the last 200 or 206 response
 # (empty when there was none), for the caller's integrity check.
+# Each request runs in a task of the default pool, and HTTP.jl's tasks for it
+# with it: on the caller's thread, the first thread for a script, an interrupt
+# landed in one of them and was lost, or held until the chunk had arrived. An
+# interrupt in the caller's wait stops the attempt's writes to `<path>.partial`
+# and is thrown at once.
 function _download_resumable(
     url::AbstractString,
     path::AbstractString,
@@ -232,10 +291,11 @@ function _download_resumable(
             continue
         end
         done = false
+        guard = _WriteGuard()
         # The offset is read inside the retry: a request that failed mid-body
         # has already appended what it received, and the next attempt must
         # continue from there, not from where the failed one started.
-        _with_retry(policy) do
+        attempt = Threads.@spawn _with_retry(_own_rng(policy)) do
             have = isfile(tmp) ? filesize(tmp) : Int64(0)
             # Each attempt judges its own response: what an earlier one
             # concluded before its connection failed does not carry over.
@@ -271,13 +331,13 @@ function _download_resumable(
                         bad_start = start           # raised outside the handler: not a transport error
                     else
                         total = _content_range_total(range)
-                        open(tmp, "a") do f
-                            _paced_copy!(f, http, policy.max_download_rate)
+                        _open_guarded(tmp, "a", guard) do f
+                            _paced_copy!(f, http, policy.max_download_rate; guard)
                         end
                     end
                 elseif st == 200                    # the range was ignored: the whole body
-                    open(tmp, "w") do f
-                        _paced_copy!(f, http, policy.max_download_rate)
+                    _open_guarded(tmp, "w", guard) do f
+                        _paced_copy!(f, http, policy.max_download_rate; guard)
                     end
                     done = true
                 elseif st == 416                    # nothing past `have`: complete
@@ -300,6 +360,7 @@ function _download_resumable(
                 ),
             )
         end
+        _await_attempt(attempt, guard)
         done && break
         filesize(tmp) > before ||
             throw(VendorError(String(url), "no progress downloading $url at byte $before"))
@@ -329,6 +390,7 @@ end
 # HTTP.jl tasks each of them makes, would take a Ctrl-C meant for a caller on
 # that thread: it was lost, or held until the chunk in flight had arrived.
 # Here only the caller waits on it.
+# Each connection draws its backoff jitter from a generator of its own.
 function _download_parallel!(
     url::AbstractString,
     tmp::AbstractString,
@@ -348,7 +410,7 @@ function _download_parallel!(
     next = Ref(1)                       # the next chunk to claim
     written = Ref(0)                    # chunks appended to `tmp`
     failure = Ref{Any}(nothing)         # the first error, rethrown below
-    function connection()
+    function connection(cpolicy::RestPolicy)
         try
             while true
                 k = 0
@@ -362,7 +424,7 @@ function _download_parallel!(
                     failure[] === nothing || break
                 end
                 a = starts[k]
-                chunk = _fetch_range(url, a, min(a + chunk_bytes, total) - 1, policy, rate)
+                chunk = _fetch_range(url, a, min(a + chunk_bytes, total) - 1, cpolicy, rate)
                 @lock cond begin
                     fetched[k] = chunk
                     notify(cond)
@@ -377,7 +439,8 @@ function _download_parallel!(
         return nothing
     end
     for _ in 1:min(n, length(starts))
-        Threads.@spawn connection()
+        cpolicy = _own_rng(policy)        # drawn here, before any connection runs
+        Threads.@spawn connection(cpolicy)
     end
     try
         for k in eachindex(starts)
@@ -497,12 +560,19 @@ _chunk_timeout(
 # measured from the start of the request: whenever the bytes received run
 # ahead of that schedule the reader sleeps, and TCP flow control holds the
 # sender back. Pacing per request means a stall or a retry backoff earns no
-# burst afterwards.
-function _paced_copy!(io::IO, http, rate::Float64)
+# burst afterwards. Under a `guard`, each write is made under its lock and none
+# once the caller has stopped the attempt.
+function _paced_copy!(
+    io::IO,
+    http,
+    rate::Float64;
+    guard::Union{Nothing,_WriteGuard} = nothing,
+)
     t0 = time()
     n = 0
     while !eof(http)
-        n += write(io, readavailable(http))
+        data = readavailable(http)
+        n += _guarded(() -> write(io, data), guard)
         if isfinite(rate)
             ahead = n / rate - (time() - t0)
             ahead > 0 && sleep(ahead)
