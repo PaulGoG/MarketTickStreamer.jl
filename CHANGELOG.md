@@ -6,6 +6,14 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.0] - 2026-12-01
+
+Ctrl-C stops a vendor download at once, on one connection as on several;
+two corrections to the vendor readers, one to the end of a capture and one
+to a compat bound; two documented constants are declared public, and a
+backfill that reaches past the time-zone rules of its exchange is warned of
+at load.
+
 ### Added
 - `DEFAULT_CONFIG` and `BYTES_PER_PRINT` are declared `public`. The manual
   already documented both; they are now covered by the versioning policy,
@@ -1307,7 +1315,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...HEAD
+[2.4.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.2.1...v2.3.0
 [2.2.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.2.0...v2.2.1
