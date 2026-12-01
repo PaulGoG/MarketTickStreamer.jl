@@ -319,10 +319,38 @@ end
             base * "[backfill]\nstart_date = 2026-08-12\nend_date = 2300-01-01\n",
             "backfill.end_date",
         )
-        for (lo, hi) in (("1678-01-01", "1678-01-02"), ("2261-12-30", "2261-12-31"))
-            cfg = loaded(base * "[backfill]\nstart_date = \"$lo\"\nend_date = \"$hi\"\n")
-            @test (cfg.backfill_start, cfg.backfill_end) == (Date(lo), Date(hi))
-        end
+        cfg = loaded(
+            base * "[backfill]\nstart_date = \"1678-01-01\"\nend_date = \"1678-01-02\"\n",
+        )
+        @test (cfg.backfill_start, cfg.backfill_end) == (Date(1678, 1, 1), Date(1678, 1, 2))
+        # The last whole year loads, past the time-zone rules of New York: warned.
+        write(
+            p,
+            base * "[backfill]\nstart_date = \"2261-12-30\"\nend_date = \"2261-12-31\"\n",
+        )
+        cfg = @test_logs (:warn, r"time-zone rules") load_config(p)
+        @test (cfg.backfill_start, cfg.backfill_end) ==
+              (Date(2261, 12, 30), Date(2261, 12, 31))
+        # The rules of a zone with daylight saving time end at a horizon year;
+        # a backfill that ends past it loads with a warning, one before it and
+        # a venue on UTC load silently.
+        write(
+            p,
+            base * "[backfill]\nstart_date = \"2040-01-02\"\nend_date = \"2040-01-03\"\n",
+        )
+        @test_logs (:warn, r"time-zone rules") load_config(p)
+        write(
+            p,
+            base * "[backfill]\nstart_date = \"2037-12-01\"\nend_date = \"2038-01-15\"\n",
+        )
+        @test_logs load_config(p)
+        write(
+            p,
+            "[provider]\nname = \"binance\"\n" *
+            base *
+            "[backfill]\nstart_date = \"2040-01-02\"\nend_date = \"2040-01-03\"\n",
+        )
+        @test_logs load_config(p)
         # Days are counted in ASCII digits only, an escaped newline does not
         # pass for the end of a date, and "today-0d" is today.
         rejected(base * "[backfill]\nstart_date = \"today-١d\"\n")   # Arabic-Indic one
@@ -359,6 +387,15 @@ end
         mktempdir();
         rate_window_s = Inf,
     )
+end
+
+@testset "config: public constants" begin
+    # Named in the README and the manual, reached qualified.
+    for name in (:DEFAULT_CONFIG, :BYTES_PER_PRINT)
+        @test Base.ispublic(MarketTickStreamer, name)
+        @test !Base.isexported(MarketTickStreamer, name)
+    end
+    @test isfile(MarketTickStreamer.DEFAULT_CONFIG)
 end
 
 @testset "scripts: argument parsing" begin

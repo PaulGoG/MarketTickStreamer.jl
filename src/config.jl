@@ -485,6 +485,14 @@ function load_config(path::AbstractString = _default_config_path())
     bf_start = config_date(get(bf, "start_date", "today-1d"), "backfill.start_date")
     bf_end = config_date(get(bf, "end_date", string(bf_start)), "backfill.end_date")
     bf_start <= bf_end || throw(ArgumentError("backfill.start_date is after end_date"))
+    # TimeZones.jl tabulates the transitions of a zone with daylight saving
+    # time up to a horizon year; the request window of a later day cannot be
+    # built, and the backfill fails there. Warned, not refused: such a
+    # configuration loaded before.
+    _tz_covers(spec.tz, bf_end + Day(1)) ||
+        @warn "backfill.end_date = $bf_end lies past the time-zone rules " *
+              "TimeZones.jl tabulates for $(spec.tz); the backfill fails with " *
+              "UnhandledTimeError at the first day past them"
     bf_source = _cfg_value(bf, "backfill", "source", String, "rest")
     bf_source in ("rest", "bulk") || throw(
         ArgumentError("backfill.source must be \"rest\" or \"bulk\", got \"$bf_source\""),
@@ -774,6 +782,18 @@ function _timestamped(d::Date, spec::AbstractString, key::AbstractString)
         ),
     )
     return d
+end
+
+# Whether the rules of `tz` cover local midnight of `d`: TimeZones.jl throws
+# `UnhandledTimeError` for an instant past the transitions it tabulates.
+function _tz_covers(tz::TimeZone, d::Date)
+    try
+        _zoned(DateTime(d), tz)
+        return true
+    catch e
+        e isa UnhandledTimeError || rethrow()
+        return false
+    end
 end
 
 load_credentials!(cfg::Config) =

@@ -56,6 +56,7 @@ using TimeZones:
     Date,
     DateTime,
     TimeZone,
+    UnhandledTimeError,
     UTC,
     VariableTimeZone,
     ZonedDateTime,
@@ -125,6 +126,10 @@ public stream_protocol!,
     spawn_watchdog,
     bump!,
     registered_providers
+
+# Constants the manual names: the configuration template the package installs,
+# and the memory a print takes once read into memory.
+public DEFAULT_CONFIG, BYTES_PER_PRINT
 
 include("errors.jl")
 include("schema.jl")
