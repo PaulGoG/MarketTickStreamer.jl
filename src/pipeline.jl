@@ -807,7 +807,9 @@ Run one complete live capture session:
 Returns `(; ticks, raw_files, status)`, `status` being the one written to the
 sidecar: `"completed"`, `"interrupted"`, or `"failed"` after a fatal stream
 error, exhausted reconnections or a session in which no connection opened
-and no print arrived, which end the session without an exception.
+and no print arrived, which end the session without an exception, and after
+an interrupt when the sink then fails while the capture shuts down. A failure
+of the sink during the capture is logged and thrown, the sidecar `failed`.
 A session that finds the market closed and does not wait returns no ticks,
 no files and `"completed"`. Blocks until the session ends. Logging is scoped
 to the call: the session runs under its own logger and the caller's global
@@ -955,6 +957,9 @@ function _run_stream(
                 @warn SINK_INTERRUPTED
             else
                 summary.status = "failed"
+                # Logged as well as thrown: the session's log is its record, and
+                # an interrupt on the way out would replace the exception.
+                sink_met && @error SINK_FAILED exception = (e, catch_backtrace())
             end
             rethrow()
         finally
@@ -987,6 +992,7 @@ _warn_shared_thread(interactive::Integer = Threads.nthreads(:interactive)) =
           "prints it has not written; start Julia without --threads=1 or --threads=N,0"
 
 const SINK_INTERRUPTED = "interrupt in the sink task; prints it had not written are lost"
+const SINK_FAILED = "sink failed during the capture"
 
 # The end of a capture: the producer is stopped, the sink writes what the
 # channel still holds, and the part is closed. The envelope finalizes the

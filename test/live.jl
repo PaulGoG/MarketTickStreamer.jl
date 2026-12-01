@@ -1038,6 +1038,8 @@ end
     # How many prints of that batch reach the part's buffer before the
     # interrupt: an interrupt partway through a write.
     @eval const SINK_PARTIAL = Ref(0)
+    # What the armed write throws: an interrupt, or an ordinary error.
+    @eval const SINK_FAULT = Ref(:interrupt)
     @eval function MarketTickStreamer.write_batch!(
         s::MarketTickStreamer.RawSink,
         trades::Vector{MarketTickStreamer.Trade},
@@ -1048,7 +1050,10 @@ end
                 t -> println(s.io, MarketTickStreamer.trade_to_json(t)),
                 trades[1:min(SINK_PARTIAL[], length(trades))],
             )
-            throw(InterruptException())
+            throw(
+                SINK_FAULT[] === :error ? ErrorException("sink broke") :
+                InterruptException(),
+            )
         end
         return invoke(
             MarketTickStreamer.write_batch!,
@@ -1149,6 +1154,19 @@ end
                 filter(endswith(suffix), readdir(raw_dir(toml); join = true))
             part(toml) = only(files(toml, ".jsonl"))
             sidecar(toml) = TOML.parsefile(only(files(toml, ".meta.toml")))["session"]
+            # The session's log, written to a file under the config's directory.
+            function logged!(toml)
+                write(
+                    toml,
+                    replace(
+                        read(toml, String),
+                        "log_to_file = false" => "log_to_file = true",
+                    ),
+                )
+                return toml
+            end
+            session_log(toml) = only(readdir(joinpath(dirname(toml), "logs"); join = true))
+            records(toml, msg) = count(l -> occursin(msg, l), eachline(session_log(toml)))
 
             # Two interrupts reach the task running the session while it waits
             # for the sink, the second during the final drain. The producer ends
@@ -1179,7 +1197,7 @@ end
 
             # An interrupt ends the sink task at its second write: the ticks are
             # those of the batch before, and the part holds that batch alone.
-            toml = clockless("sinkcut"; flush_interval_s = 0.2)
+            toml = logged!(clockless("sinkcut"; flush_interval_s = 0.2))
             result = Base.invokelatest(
                 run_stream,
                 load_config(toml);
@@ -1190,6 +1208,7 @@ end
             @test result.status == meta["status"] == "interrupted"
             @test result.ticks == meta["ticks"] == 3
             @test countlines(part(toml)) == 3
+            @test records(toml, MarketTickStreamer.SINK_INTERRUPTED) == 1
 
             # The interrupt ends the sink task partway through its second
             # write: one print of that batch is in the part's buffer, and
@@ -1209,6 +1228,28 @@ end
             @test result.ticks == meta["ticks"] == 3
             @test countlines(part(toml)) == 4
             @test length(read_raw([part(toml)])) == 4
+
+            # The sink fails otherwise at its second write: the failure is
+            # thrown from the capture, the sidecar says failed, and the log
+            # records it once, as the capture's and not as a drain's.
+            toml = logged!(clockless("sinkfail"; flush_interval_s = 0.2))
+            SINK_FAULT[] = :error
+            err = try
+                Base.invokelatest(run_stream, load_config(toml); provider = SinkCutProvider())
+                nothing
+            catch e
+                e
+            finally
+                SINK_FAULT[] = :interrupt
+            end
+            meta = sidecar(toml)
+            @test !SINK_INTERRUPT[]
+            @test err isa TaskFailedException &&
+                  err.task.exception isa ErrorException &&
+                  err.task.exception.msg == "sink broke"
+            @test meta["status"] == "failed" && meta["ticks"] == 3
+            @test records(toml, MarketTickStreamer.SINK_FAILED) == 1
+            @test records(toml, "sink failed while draining") == 0
 
             # The interrupt ends the sink task during the final drain: the
             # session is interrupted, not failed, and nothing was written.
