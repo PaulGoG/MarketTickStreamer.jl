@@ -286,6 +286,72 @@ end
     end
     @test AlpacaProvider("k", "s", "iex", "a", "b", "c").rest ==
           MarketTickStreamer.RestPolicy()
+    # A request is sent from a task of the default pool: its value comes back,
+    # its failure is thrown as raised, and an interrupt in the caller's wait is
+    # thrown at once while the request runs on.
+    @test MarketTickStreamer._in_default_pool(() -> 42) == 42
+    @test MarketTickStreamer._in_default_pool(() -> Threads.threadpool(current_task())) ===
+          :default
+    @test_throws ArgumentError MarketTickStreamer._in_default_pool(
+        () -> throw(ArgumentError("refused")),
+    )
+    started = Threads.Atomic{Bool}(false)
+    release = Base.Event()
+    done = Threads.Atomic{Bool}(false)
+    caller = @async MarketTickStreamer._in_default_pool() do
+        started[] = true
+        wait(release)
+        done[] = true
+        1
+    end
+    # bounded, so that a call that never runs `f` fails instead of hanging
+    @test timedwait(() -> started[], 10.0) === :ok
+    schedule(caller, InterruptException(); error = true)
+    t = @elapsed err = try
+        fetch(caller)
+        nothing
+    catch e
+        e
+    end
+    @test err isa TaskFailedException && err.task.exception isa InterruptException
+    @test t < 1.0
+    @test !done[]
+    notify(release)
+    for _ in 1:50
+        done[] && break
+        sleep(0.02)
+    end
+    @test done[]
+    # A lock taken through interrupts: the interrupt is held back until the lock
+    # is free, the body runs, and the interrupt is thrown after the release.
+    l = ReentrantLock()
+    held = Base.Event()
+    release = Base.Event()
+    holder = Threads.@spawn lock(l) do
+        notify(held)
+        wait(release)
+    end
+    wait(held)
+    ran = Threads.Atomic{Bool}(false)
+    waiter = @async MarketTickStreamer._lock_through_interrupts(() -> (ran[] = true), l)
+    sleep(0.2)
+    schedule(waiter, InterruptException(); error = true)
+    sleep(0.2)
+    @test !istaskdone(waiter) && !ran[]
+    notify(release)
+    @test (
+        try
+            wait(waiter)
+            false
+        catch e
+            e isa TaskFailedException && e.task.exception isa InterruptException
+        end
+    )
+    @test ran[]
+    @test !islocked(l)
+    wait(holder)
+    @test MarketTickStreamer._lock_through_interrupts(() -> :value, ReentrantLock()) ===
+          :value
 end
 
 @testset "logging is scoped to the session" begin

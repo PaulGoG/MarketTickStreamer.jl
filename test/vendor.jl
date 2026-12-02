@@ -913,8 +913,10 @@ end
             @test length(kept) < 1 << 20 || length(kept) % (1 << 20) == 0
             sleep(1.5)
             @test (isfile(ip * ".partial") ? filesize(ip * ".partial") : 0) == length(kept)
-            # The same on one connection, in the first chunk: the request left
-            # running writes nothing more once the call has returned.
+            # The same on one connection, in the first chunk: the request runs off
+            # the caller's thread, so the call returns at the interrupt, and the
+            # file does not grow afterwards. The loopback host delivers the chunk
+            # at once, so the write guard itself is exercised by the case below.
             seq = MarketTickStreamer.RestPolicy(10, 5, 1; max_download_rate = 2e5)
             sp = joinpath(dir, "interrupted-seq.bin")
             caller = @async MarketTickStreamer._download_resumable(
@@ -1001,8 +1003,8 @@ end
                 close(small_server)
             end
             # The write guard of a download attempt: a stop of the guard or of its
-            # parent refuses every later write; a stop waits for the lock but takes
-            # effect before it, so an interrupt during that wait leaves it in force.
+            # parent refuses every later write; a stop takes effect before it waits
+            # for the lock, and the wait holds through interrupts.
             g = MarketTickStreamer._WriteGuard()
             c = MarketTickStreamer._child(g)
             @test MarketTickStreamer._guarded(() -> 1, c) == 1
@@ -1025,6 +1027,11 @@ end
             stopper = @async MarketTickStreamer._stop!(g)
             sleep(0.2)
             schedule(stopper, InterruptException(); error = true)
+            sleep(0.2)
+            # the interrupt is held back while the lock is awaited
+            @test !istaskdone(stopper)
+            @test MarketTickStreamer._stopped(g)
+            notify(release)
             @test (
                 try
                     wait(stopper)
@@ -1033,8 +1040,40 @@ end
                     e isa TaskFailedException && e.task.exception isa InterruptException
                 end
             )
-            @test MarketTickStreamer._stopped(g)
+            wait(holder)
+            # Two interrupts in the wait for an attempt: the first stops the guard,
+            # the second lands while the stop awaits the lock of a write in
+            # progress. The call ends only after that write has reached the file.
+            g = MarketTickStreamer._WriteGuard()
+            partial = joinpath(dir, "two-interrupts.bin.partial")
+            touch(partial)
+            entered = Base.Event()
+            release = Base.Event()
+            holder = Threads.@spawn MarketTickStreamer._guarded(g) do
+                notify(entered)
+                wait(release)
+                open(io -> write(io, b"late"), partial, "a")
+            end
+            wait(entered)
+            attempt = Threads.@spawn wait(release)
+            caller = @async try
+                MarketTickStreamer._await_attempt(attempt, g)
+                (:returned, filesize(partial))
+            catch e
+                (e, filesize(partial))
+            end
+            sleep(0.3)
+            schedule(caller, InterruptException(); error = true)
+            sleep(0.3)
+            @test !istaskdone(caller) && MarketTickStreamer._stopped(g)
+            schedule(caller, InterruptException(); error = true)
+            sleep(0.3)
+            @test !istaskdone(caller)
+            @test filesize(partial) == 0
             notify(release)
+            ended, size_then = fetch(caller)
+            @test ended isa InterruptException
+            @test size_then == 4
             wait(holder)
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
