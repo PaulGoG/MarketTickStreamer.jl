@@ -6,6 +6,27 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Ctrl-C could be lost during a request sent from the main task: the
+  market-clock call before a capture, the pages of an Alpaca or Binance
+  backfill, and the size and checksum lookups of the vendor fetchers. HTTP.jl
+  runs a request in tasks of the pool of the task that sends it, and on the
+  first thread the interrupt landed in the task reading the response, which
+  passed it on only after reading the rest of the body; on a body slower than
+  the read timeout it did not pass it on at all, and the request timed out and
+  was retried. These requests now run in the default pool, as downloads do
+  since 2.4.0, and Ctrl-C ends the call at once.
+- A second Ctrl-C while a stopped download waited for the write in progress
+  let the call return before that write had reached the partial file, so a
+  resume in the same process at that moment could append after a stale
+  length. The stop now waits for the write through further interrupts. An
+  interrupt while a parallel download started its connections, or while it
+  recorded its own end, left the connections waiting with the chunks they
+  held; they now end with the transfer.
+- The architecture page states what an interrupt does in a request's tasks
+  without an interactive thread, and that a download stopped during a retry's
+  backoff sends one more request, which writes nothing.
+
 ## [2.4.0] - 2026-12-01
 
 Ctrl-C stops a vendor download at once, on one connection as on several;

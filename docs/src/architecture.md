@@ -144,12 +144,18 @@ thread of the task that takes the lock when that task is pinned itself, as
 the main task is, so the lock is taken from a task of the default pool;
 taken from the main task, the timer would wait on the first thread from its
 first refresh on, a minute into the session, and take every interrupt meant for
-the session. A vendor download runs its requests in the default pool for the
-same reason, so that Ctrl-C reaches a backfill or a fetch at once. The
-market-clock request a capture makes before its session runs HTTP.jl's tasks on
-the first thread while it lasts; an interrupt that lands in one of them ends the
-request and reaches the caller, and HTTP.jl closes a request that timed out
-within about a second. A capture started in a task of its own
+the session. Every request to a venue or an archive host runs in the default
+pool for the same reason: the market-clock call before a capture, the pages of
+a backfill, the size and checksum lookups of the vendor fetchers and their
+downloads. HTTP.jl runs a request in tasks of the pool of the task that sends
+it, and on the first thread the one reading the response would take an
+interrupt meant for the caller and pass it on only once it had read the rest of
+the body: a slow body held Ctrl-C back, and one slower than the read timeout
+turned it into a timeout, which was retried. Ctrl-C thus reaches a capture's
+start, a backfill or a fetch at once, and the request it leaves behind ends on
+its own: HTTP.jl closes the connection when the timeout fires. A download stopped while
+an attempt sleeps in a retry's backoff sends one more request, which writes
+nothing. A capture started in a task of its own
 (`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started with
 `--threads=1` or `--threads=N,0`, the session's tasks share the first thread,
 and where the interrupt lands decides what it does:
@@ -163,6 +169,9 @@ and where the interrupt lands decides what it does:
 - in a guard task (the session deadline, the stop at the close, the 5 s bound
   on the shutdown), it ends that guard alone and the session runs on without
   it;
+- in one of HTTP.jl's tasks for a request, it reaches the caller only once the
+  rest of the response has been read, and not at all when the read timeout
+  fires first: the request is then retried;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
   lock.

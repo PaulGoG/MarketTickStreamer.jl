@@ -152,21 +152,45 @@ function _with_retry(f, policy::RestPolicy)
     end
 end
 
+# `f()` in a task of the default pool, its value returned and its failure thrown
+# as raised. HTTP.jl runs a request in tasks of the pool of the task that sends
+# it; from the main task they would wait on the first thread, where Julia throws
+# an interrupt in the task that last waited there, the one reading the response.
+# HTTP.jl passes such an interrupt on only once it has read the rest of the body,
+# and when the read timeout fires first the caller gets a timeout, which is
+# retried, and the interrupt is lost. Here only the caller waits on that thread;
+# an interrupt in its wait is thrown at once, and the request ends on its own,
+# at its timeout at the latest.
+function _in_default_pool(f)
+    task = Threads.@spawn f()
+    try
+        wait(task)
+    catch e
+        e isa TaskFailedException && e.task === task && throw(task.exception)
+        rethrow()
+    end
+    return fetch(task)
+end
+
+# A GET on the policy's retry schedule, sent from a task of the default pool.
 _get_with_retry(url, headers; query = nothing, policy::RestPolicy = RestPolicy()) =
     _with_retry(policy) do
-        HTTP.get(
-            url,
-            headers;
-            query,
-            retry = false,
-            readtimeout = policy.request_timeout_s,
-            connect_timeout = policy.connect_timeout_s,
-        )
+        _in_default_pool() do
+            HTTP.get(
+                url,
+                headers;
+                query,
+                retry = false,
+                readtimeout = policy.request_timeout_s,
+                connect_timeout = policy.connect_timeout_s,
+            )
+        end::HTTP.Response
     end
 
 # One request for a caller that reads the status itself, 404 included: a
 # retryable status is retried on the policy's schedule and thrown when it
-# persists, any other response is returned as it came.
+# persists, any other response is returned as it came. The request is sent from
+# a task of the default pool (`_in_default_pool`).
 function _request_with_retry(
     method::AbstractString,
     url::AbstractString,
@@ -180,9 +204,10 @@ function _request_with_retry(
         connect_timeout = policy.connect_timeout_s,
     )
     return _with_retry(policy) do
-        r =
+        r = _in_default_pool() do
             query === nothing ? HTTP.request(method, url; kw...) :
             HTTP.request(method, url; query, kw...)
+        end::HTTP.Response
         r.status in RETRYABLE_STATUS &&
             throw(HTTP.StatusError(r.status, method, String(url), r))
         r
@@ -201,6 +226,31 @@ _own_rng(policy::RestPolicy) = RestPolicy(
     download_connections = policy.download_connections,
 )
 
+# `f()` under `l`, taken whatever interrupts arrive while it is awaited: the
+# last of them is thrown once `f()` has run and `l` is released, otherwise
+# `f()`'s value is returned. Taking a lock is interruptible, and the few
+# statements a stop or the end of a transfer must complete would otherwise be
+# skipped by a second Ctrl-C.
+function _lock_through_interrupts(f, l)
+    interrupt = nothing
+    while true
+        try
+            lock(l)
+            break
+        catch e
+            e isa InterruptException || rethrow()
+            interrupt = e
+        end
+    end
+    value = try
+        f()
+    finally
+        unlock(l)
+    end
+    interrupt === nothing || throw(interrupt)
+    return value
+end
+
 # The file writes of a download attempt that its caller can stop: once
 # `stopped` is set, under `lock`, the attempt opens and writes nothing more.
 # A guard made by `_child` shares its parent's lock and is stopped with it as
@@ -216,11 +266,12 @@ _WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock(), nothin
 _child(g::_WriteGuard) = _WriteGuard(Threads.Atomic{Bool}(false), g.lock, g)
 
 _stopped(g::_WriteGuard) = g.stopped[] || (g.parent !== nothing && _stopped(g.parent))
-# The flag is set before the lock is taken: a second interrupt while the lock is
-# awaited leaves it set. Taking the lock then waits for a write in progress.
+# The flag is set before the lock is awaited, and the wait holds through
+# interrupts, the last of which is thrown once the lock has been taken: a stop
+# returns or throws only after a write in progress has ended.
 function _stop!(g::_WriteGuard)
     g.stopped[] = true
-    @lock g.lock nothing
+    _lock_through_interrupts(() -> nothing, g.lock)
     return nothing
 end
 
@@ -256,8 +307,8 @@ end
 
 # Wait for `attempt`, whose failure is thrown as raised. Whatever ends the
 # wait otherwise, an interrupt in the caller or a failure of the attempt, the
-# attempt's writes stop, after one in progress; an interrupt is thrown at once,
-# and the attempt's request ends on its own.
+# attempt's writes stop, after one in progress, before anything is thrown; an
+# interrupt is thrown then, and the attempt's request ends on its own.
 function _await_attempt(attempt::Task, guard::_WriteGuard)
     try
         wait(attempt)
@@ -426,7 +477,8 @@ end
 # task that last waited on its first thread, and connections there, with the
 # HTTP.jl tasks each of them makes, would take a Ctrl-C meant for a caller on
 # that thread: it was lost, or held until the chunk in flight had arrived.
-# Here only the caller waits on it.
+# Here only the caller waits on it, and an interrupt as the connections start or
+# while the transfer records its end still ends every connection.
 # Each connection draws its backoff jitter from a generator of its own.
 function _download_parallel!(
     url::AbstractString,
@@ -468,18 +520,18 @@ function _download_parallel!(
                 end
             end
         catch e
-            @lock cond begin
+            _lock_through_interrupts(cond) do
                 failure[] === nothing && (failure[] = e)
                 notify(cond)
             end
         end
         return nothing
     end
-    for _ in 1:min(n, length(starts))
-        cpolicy = _own_rng(policy)        # drawn here, before any connection runs
-        Threads.@spawn connection(cpolicy)
-    end
     try
+        for _ in 1:min(n, length(starts))
+            cpolicy = _own_rng(policy)        # drawn here, before any connection runs
+            Threads.@spawn connection(cpolicy)
+        end
         for k in eachindex(starts)
             chunk = @lock cond begin
                 while !haskey(fetched, k)
@@ -496,7 +548,7 @@ function _download_parallel!(
             progress(starts[k] + length(chunk))
         end
     catch e
-        @lock cond begin
+        _lock_through_interrupts(cond) do
             failure[] === nothing && (failure[] = e)
             notify(cond)
         end
