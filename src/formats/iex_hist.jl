@@ -40,12 +40,15 @@ end
 _iex_tape(tape::AbstractString, ::AbstractString) = String(tape)
 _iex_tape(tape::AbstractDict, sym::AbstractString) = String(get(tape, sym, ""))
 
-@noinline _iex_short(name::AbstractString, t::UInt8, len::Integer) = throw(
-    IntegrityError(
-        name,
-        "$name: IEX $(Char(t)) message of $len bytes, expected at least 38",
-    ),
-)
+# A message shorter than its type's fixed length: `least` bytes for a System
+# Event, 38 for a trade report or a trade break.
+@noinline _iex_short(name::AbstractString, t::UInt8, len::Integer, least::Integer = 38) =
+    throw(
+        IntegrityError(
+            name,
+            "$name: IEX $(Char(t)) message of $len bytes, expected at least $least",
+        ),
+    )
 
 @noinline _iex_malformed(name::AbstractString, blen::Integer) =
     throw(IntegrityError(name, "$name: pcapng block of $blen bytes is malformed"))
@@ -372,9 +375,10 @@ function iex_hist_trades(
                 (n_broken[] += 1)
         elseif t == UInt8('S')
             # System Event (IEX TOPS v1.66 and DEEP v1.08 specifications, p. 7):
-            # the event byte at offset 1; End of Messages ('C') is always the last
-            # message of a session.
-            len >= 2 && buf[m+1] == UInt8('C') && push!(ended, current[])
+            # 10 bytes, the event byte at offset 1; End of Messages ('C') is always
+            # the last message of a session.
+            len >= 10 || _iex_short(file_name, t, len, 10)
+            buf[m+1] == UInt8('C') && push!(ended, current[])
         end
         return nothing
     end

@@ -375,6 +375,9 @@ function _download_resumable(
         # has already appended what it received, and the next attempt must
         # continue from there, not from where the failed one started.
         attempt = Threads.@spawn _with_retry(apolicy) do
+            # A stopped attempt sends no further request: one asleep in a
+            # retry's backoff when it was stopped ends here when it wakes.
+            _stopped(guard) && throw(InterruptException())
             have = isfile(tmp) ? filesize(tmp) : Int64(0)
             # Each attempt judges its own response: what an earlier one
             # concluded before its connection failed does not carry over.
@@ -470,7 +473,8 @@ end
 # connection runs more than `2n` chunks ahead of the file, which bounds the
 # memory held at about `3n` chunks. The rate cap is shared
 # out evenly. The first failure (after the policy's retries) ends the
-# transfer and is rethrown; requests in flight finish on their own.
+# transfer and is rethrown; requests in flight finish on their own, and no
+# connection sends another.
 # `progress` is called with the length of `tmp` after each append.
 #
 # The connections run in the default pool. Julia throws an interrupt in the
@@ -499,6 +503,7 @@ function _download_parallel!(
     next = Ref(1)                       # the next chunk to claim
     written = Ref(0)                    # chunks appended to `tmp`
     failure = Ref{Any}(nothing)         # the first error, rethrown below
+    ended = Threads.Atomic{Bool}(false)  # set with `failure`: connections stop retrying
     function connection(cpolicy::RestPolicy)
         try
             while true
@@ -513,7 +518,14 @@ function _download_parallel!(
                     failure[] === nothing || break
                 end
                 a = starts[k]
-                chunk = _fetch_range(url, a, min(a + chunk_bytes, total) - 1, cpolicy, rate)
+                chunk = _fetch_range(
+                    url,
+                    a,
+                    min(a + chunk_bytes, total) - 1,
+                    cpolicy,
+                    rate;
+                    stopped = () -> ended[],
+                )
                 @lock cond begin
                     fetched[k] = chunk
                     notify(cond)
@@ -521,6 +533,7 @@ function _download_parallel!(
             end
         catch e
             _lock_through_interrupts(cond) do
+                ended[] = true
                 failure[] === nothing && (failure[] = e)
                 notify(cond)
             end
@@ -549,6 +562,7 @@ function _download_parallel!(
         end
     catch e
         _lock_through_interrupts(cond) do
+            ended[] = true
             failure[] === nothing && (failure[] = e)
             notify(cond)
         end
@@ -559,19 +573,24 @@ end
 
 # Bytes `a:b` of `url` at no more than `rate` bytes per second, in one Range
 # request retried on the policy's schedule from the last byte received. Only a
-# 206 that starts where asked is accepted.
+# 206 that starts where asked is accepted. It sends no further request once
+# `stopped()` is true.
 function _fetch_range(
     url::AbstractString,
     a::Int64,
     b::Int64,
     policy::RestPolicy,
-    rate::Float64,
+    rate::Float64;
+    stopped = () -> false,
 )
     len = b - a + 1
     buf = IOBuffer(; sizehint = len)
     while position(buf) < len
         got = position(buf)
         _with_retry(policy) do
+            # The transfer has ended (a failure elsewhere, an interrupt in its
+            # caller): no further request.
+            stopped() && throw(InterruptException())
             from = a + position(buf)
             # An attempt that failed after its last byte left nothing to ask for.
             from > b && return nothing

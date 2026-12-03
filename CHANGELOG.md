@@ -23,9 +23,18 @@ Notable changes to MarketTickStreamer.jl. The format follows
   interrupt while a parallel download started its connections, or while it
   recorded its own end, left the connections waiting with the chunks they
   held; they now end with the transfer.
+- A download stopped by Ctrl-C went on retrying in the background while the
+  host kept failing (rate limits, server errors, timeouts), up to the policy's
+  retries, on one connection as on several: it wrote nothing, but kept sending
+  requests to a host that was refusing them. A stopped attempt, and every
+  connection of a stopped or failed parallel transfer, now ends at its next
+  try; a request already in flight runs to its end.
+- An IEX System Event shorter than the 10 bytes the TOPS and DEEP
+  specifications define was taken as End of Messages when it carried the
+  event code `C`. Such a message now fails the reader with `IntegrityError`,
+  as a short trade report or trade break does.
 - The architecture page states what an interrupt does in a request's tasks
-  without an interactive thread, and that a download stopped during a retry's
-  backoff sends one more request, which writes nothing.
+  without an interactive thread.
 
 ## [2.4.0] - 2026-12-01
 

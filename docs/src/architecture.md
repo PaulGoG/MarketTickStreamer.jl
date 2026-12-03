@@ -153,9 +153,10 @@ interrupt meant for the caller and pass it on only once it had read the rest of
 the body: a slow body held Ctrl-C back, and one slower than the read timeout
 turned it into a timeout, which was retried. Ctrl-C thus reaches a capture's
 start, a backfill or a fetch at once, and the request it leaves behind ends on
-its own: HTTP.jl closes the connection when the timeout fires. A download stopped while
-an attempt sleeps in a retry's backoff sends one more request, which writes
-nothing. A capture started in a task of its own
+its own: HTTP.jl closes the connection when the timeout fires. A stopped
+download sends no further request: an attempt or a connection asleep in a
+retry's backoff ends when it wakes, and a request already in flight runs to its
+end and writes nothing. A capture started in a task of its own
 (`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started with
 `--threads=1` or `--threads=N,0`, the session's tasks share the first thread,
 and where the interrupt lands decides what it does:
