@@ -123,6 +123,12 @@
         write(gzcut, read(gz)[1:(end-12)])
         gc = itch50_trades(gzcut, date; broken = :keep)
         @test gc.truncated && gc.messages <= 25
+        # a cut inside the gzip trailer: every message is there, End of Messages
+        # included, and the cut alone makes the file incomplete
+        gztrailer = joinpath(dir, "cut-trailer.gz")
+        write(gztrailer, read(gz)[1:(end-4)])
+        gt = itch50_trades(gztrailer, date; broken = :keep)
+        @test gt.messages == full.messages && gt.truncated
         # damaged gzip data is not a cut: a flipped byte fails the reader
         gzbad = joinpath(dir, "bad.gz")
         bad = read(gz)
@@ -299,6 +305,26 @@ end
             vcat(ng, epb(frame(seg_end)), epb(frame(seg_s8)), epb(frame(seg_s8_end))),
         )
         @test !iex_hist_trades(f8c).truncated
+        # DEEP 1.0 (protocol 0x8004) closes its sessions the same way
+        seg_d = segment(0x8004, 9, 1, [T("AAPL", 0x00, t0 + 12, 100, 1_500_000, 7)])
+        seg_d_end = segment(0x8004, 9, 2, [S('C', t0 + 13)])
+        fd = joinpath(dir, "deep.pcapng")
+        write(fd, vcat(shb(), idb(), epb(frame(seg_d))))
+        rd = iex_hist_trades(fd)
+        @test rd.feed == "DEEP1.0" && rd.truncated && rd.prints == 1
+        write(fd, vcat(shb(), idb(), epb(frame(seg_d)), epb(frame(seg_d_end))))
+        @test !iex_hist_trades(fd).truncated
+        # a System Event shorter than its 10 bytes is malformed, not an end
+        seg_short = segment(0x8003, 7, 11, [UInt8['S', 'C']])
+        fs = joinpath(dir, "short_event.pcapng")
+        write(fs, vcat(ng, epb(frame(seg_short))))
+        err = try
+            iex_hist_trades(fs)
+            nothing
+        catch e
+            e
+        end
+        @test err isa IntegrityError && occursin("expected at least 10", err.msg)
         all_r = iex_hist_trades(f; tape = Dict("MSFT" => "C"))
         @test [t.id for t in all_r.trades] == [1, 3, 4, 5]
         @test all_r.trades[2] ==
@@ -363,6 +389,16 @@ end
             write(io, ng)
         end
         @test iex_hist_trades(gz; symbols = ["AAPL", "SPY"]).trades == r.trades
+        # The same capture with its End of Messages, compressed whole: complete.
+        # A member cut inside its trailer keeps every message and reads as a cut.
+        gzc = joinpath(dir, "complete.pcap.gz")
+        open(GzipCompressorStream, gzc, "w") do io
+            write(io, vcat(ng, epb(frame(seg_end))))
+        end
+        @test !iex_hist_trades(gzc).truncated
+        gzcut = joinpath(dir, "cut.pcap.gz")
+        write(gzcut, read(gzc)[1:(end-4)])
+        @test iex_hist_trades(gzcut).truncated
         # damaged gzip data is not a cut: a flipped byte fails the reader
         gzdamaged = joinpath(dir, "bad.pcap.gz")
         damaged = read(gz)
@@ -386,10 +422,11 @@ end
             e
         end
         @test err isa IntegrityError && occursin("corrupt gzip data", err.msg)
-        # One stray byte, or the start of another zlib header, reads as a cut;
-        # two zero bytes are refused.
+        # After a complete capture, one stray byte or the start of another zlib
+        # header reads as a cut, which alone makes it incomplete; two zero bytes
+        # are refused.
         for (tail, cut) in (([0x00], true), ([0x78, 0x9c], true), ([0x00, 0x00], false))
-            write(gztail, vcat(read(gz), tail))
+            write(gztail, vcat(read(gzc), tail))
             got = try
                 iex_hist_trades(gztail)
             catch e
@@ -1075,6 +1112,70 @@ end
             @test ended isa InterruptException
             @test size_then == 4
             wait(holder)
+            # A stopped attempt sends no further request: a host that keeps
+            # failing sees the try in flight and nothing after it.
+            fail_port = freeport(9011)
+            hits = Threads.Atomic{Int}(0)
+            fail_server = HTTP.serve!("127.0.0.1", fail_port; verbose = false) do _
+                Threads.atomic_add!(hits, 1)
+                HTTP.Response(503)
+            end
+            try
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$fail_port/x",
+                    joinpath(dir, "stopped.bin"),
+                    MarketTickStreamer.RestPolicy(1, 1, 1),
+                )
+                @test timedwait(() -> hits[] >= 1, 30.0) === :ok
+                schedule(caller, InterruptException(); error = true)
+                err = try
+                    fetch(caller)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa TaskFailedException &&
+                      err.task.exception isa InterruptException
+                sleep(2.5)                  # past the first backoff, 1.5 s at most
+                @test hits[] == 1
+            finally
+                close(fail_server)
+            end
+            # The same for a parallel transfer: once the first chunk has named the
+            # length, both connections fail with 503; after the stop neither retries.
+            pfail_port = freeport(9013)
+            phits = Threads.Atomic{Int}(0)
+            pfail_server = HTTP.serve!("127.0.0.1", pfail_port; verbose = false) do _
+                k = Threads.atomic_add!(phits, 1) + 1
+                k == 1 || return HTTP.Response(503)
+                HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-999/4000", "Content-Length" => "1000"],
+                    zeros(UInt8, 1000),
+                )
+            end
+            try
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$pfail_port/x",
+                    joinpath(dir, "stopped-parallel.bin"),
+                    MarketTickStreamer.RestPolicy(1, 1, 1; download_connections = 2);
+                    chunk_bytes = 1000,
+                )
+                @test timedwait(() -> phits[] >= 3, 30.0) === :ok
+                schedule(caller, InterruptException(); error = true)
+                err = try
+                    fetch(caller)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa TaskFailedException &&
+                      err.task.exception isa InterruptException
+                sleep(2.5)                  # past the first backoff, 1.5 s at most
+                @test phits[] == 3
+            finally
+                close(pfail_server)
+            end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")
