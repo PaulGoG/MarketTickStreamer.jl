@@ -398,7 +398,8 @@ end
         @test !iex_hist_trades(gzc).truncated
         gzcut = joinpath(dir, "cut.pcap.gz")
         write(gzcut, read(gzc)[1:(end-4)])
-        @test iex_hist_trades(gzcut).truncated
+        gcut = iex_hist_trades(gzcut)
+        @test gcut.messages == rc.messages && gcut.truncated
         # damaged gzip data is not a cut: a flipped byte fails the reader
         gzdamaged = joinpath(dir, "bad.pcap.gz")
         damaged = read(gz)
@@ -433,7 +434,7 @@ end
                 e
             end
             if cut
-                @test got isa NamedTuple && got.truncated
+                @test got isa NamedTuple && got.truncated && got.messages == rc.messages
             else
                 @test got isa IntegrityError && occursin("corrupt gzip data", got.msg)
             end
