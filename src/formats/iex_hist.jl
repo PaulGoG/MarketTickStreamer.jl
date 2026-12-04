@@ -295,7 +295,8 @@ length check), or with stray bytes after the end of its gzip data such as zero
 padding, which gzip itself ignores with a warning, throws
 [`IntegrityError`](@ref); damage that makes the data appear to end early, a
 single stray byte, and bytes that begin another zlib or gzip header read as a
-cut.
+cut. A Trade Report or Trade Break shorter than its 38 bytes, or a System
+Event shorter than its 10, throws `IntegrityError` as well.
 """
 function iex_hist_trades(
     path::AbstractString;

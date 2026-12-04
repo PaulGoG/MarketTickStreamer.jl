@@ -9,32 +9,37 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ### Fixed
 - Ctrl-C could be lost during a request sent from the main task: the
   market-clock call before a capture, the pages of an Alpaca or Binance
-  backfill, and the size and checksum lookups of the vendor fetchers. HTTP.jl
-  runs a request in tasks of the pool of the task that sends it, and on the
-  first thread the interrupt landed in the task reading the response, which
-  passed it on only after reading the rest of the body; on a body slower than
-  the read timeout it did not pass it on at all, and the request timed out and
-  was retried. These requests now run in the default pool, as downloads do
-  since 2.4.0, and Ctrl-C ends the call at once.
+  backfill, `condition_map`, the IEX HIST index, and the size and checksum
+  lookups of the vendor fetchers. HTTP.jl runs a request in tasks of the pool
+  of the task that sends it, and on the first thread an interrupt during the
+  response body landed in the task reading it and never reached the caller:
+  the request ran on to its read timeout and was retried, and a retry that
+  succeeded let the call return as if Ctrl-C had not been pressed. These
+  requests now run in the default pool, as downloads do since 2.4.0, and with
+  an interactive thread, Julia's default, Ctrl-C ends the call at once.
 - A second Ctrl-C while a stopped download waited for the write in progress
   let the call return before that write had reached the partial file, so a
   resume in the same process at that moment could append after a stale
-  length. The stop now waits for the write through further interrupts. An
-  interrupt while a parallel download started its connections, or while it
-  recorded its own end, left the connections waiting with the chunks they
-  held; they now end with the transfer.
+  length. The stop now waits for the write through further interrupts; where
+  a write never returns (a file system that has stopped answering), Ctrl-C no
+  longer ends the download and SIGTERM does, as for a capture. An interrupt
+  while a parallel download started its connections, or while it recorded its
+  own end, left the connections waiting with the chunks they held; they now
+  end with the transfer.
 - A download stopped by Ctrl-C went on retrying in the background while the
   host kept failing (rate limits, server errors, timeouts), up to the policy's
   retries, on one connection as on several: it wrote nothing, but kept sending
   requests to a host that was refusing them. A stopped attempt, and every
   connection of a stopped or failed parallel transfer, now ends at its next
-  try; a request already in flight runs to its end.
+  try. A request already in flight is not cancelled: on one connection it ends
+  at its next write, on several it reads its chunk to the end, and neither
+  writes to the partial file.
 - An IEX System Event shorter than the 10 bytes the TOPS and DEEP
   specifications define was taken as End of Messages when it carried the
   event code `C`. Such a message now fails the reader with `IntegrityError`,
   as a short trade report or trade break does.
 - The architecture page states what an interrupt does in a request's tasks
-  without an interactive thread.
+  without an interactive thread, and what a download's stop waits for.
 
 ## [2.4.0] - 2026-12-01
 

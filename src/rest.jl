@@ -156,11 +156,10 @@ end
 # as raised. HTTP.jl runs a request in tasks of the pool of the task that sends
 # it; from the main task they would wait on the first thread, where Julia throws
 # an interrupt in the task that last waited there, the one reading the response.
-# HTTP.jl passes such an interrupt on only once it has read the rest of the body,
-# and when the read timeout fires first the caller gets a timeout, which is
-# retried, and the interrupt is lost. Here only the caller waits on that thread;
-# an interrupt in its wait is thrown at once, and the request ends on its own,
-# at its timeout at the latest.
+# Taken there while the body arrives, the interrupt does not reach the caller:
+# the caller gets the read timeout instead, which is retried, and the interrupt
+# is lost. Here only the caller waits on that thread; an interrupt in its wait
+# is thrown at once, and the request ends on its own, within its timeouts.
 function _in_default_pool(f)
     task = Threads.@spawn f()
     try
@@ -336,9 +335,9 @@ end
 # Each request runs in a task of the default pool, and HTTP.jl's tasks for it
 # with it: on the caller's thread, the first thread for a script, an interrupt
 # landed in one of them and was lost, or held until the chunk had arrived. An
-# interrupt in the caller's wait is thrown at once; it, a failure of the attempt
-# and the end of each try stop the writes to `<path>.partial` of the requests
-# they leave running.
+# interrupt in the caller's wait is thrown once a write in progress has ended;
+# it, a failure of the attempt and the end of each try stop the writes to
+# `<path>.partial` of the requests they leave running.
 function _download_resumable(
     url::AbstractString,
     path::AbstractString,
