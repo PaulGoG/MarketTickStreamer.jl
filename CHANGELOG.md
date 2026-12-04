@@ -6,6 +6,16 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-05
+
+Corrections to Ctrl-C during REST requests and vendor downloads, and one to
+the IEX reader. Ctrl-C during a request sent from the main task could be lost
+to a timeout and a retry; a second Ctrl-C could end a stopped download before
+its write in progress had reached the partial file; a stopped download went on
+retrying against a host that kept failing; and a short IEX System Event was
+taken as End of Messages. No file, configuration key, status or exported name
+is added, removed or redefined.
+
 ### Fixed
 - Ctrl-C could be lost during a request sent from the main task and read
   whole: the market-clock call before a capture, the pages of an Alpaca or
@@ -1350,7 +1360,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.0...v2.3.1
 [2.3.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.2.1...v2.3.0
