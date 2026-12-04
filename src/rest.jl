@@ -274,9 +274,11 @@ function _stop!(g::_WriteGuard)
     return nothing
 end
 
-# `f()` under `guard`'s lock, unless the guard has been stopped: then the
-# request writing under it ends with an `InterruptException`. Without a guard,
-# `f()`.
+# `f()` under `guard`'s lock, unless the guard has been stopped: then an
+# `InterruptException` is thrown in the handler of the request writing under
+# it. HTTP.jl passes the failure on once it has read what remains of the
+# response, outside `_paced_copy!` and so outside the rate cap, or at once when
+# the host closes the connection after it. Without a guard, `f()`.
 _guarded(f, ::Nothing) = f()
 function _guarded(f, guard::_WriteGuard)
     @lock guard.lock begin
@@ -326,7 +328,8 @@ end
 # the policy's schedule. A server that ignores the range (200) streams the
 # whole body in one request; 404 returns `found = false` with nothing
 # written; 416 past the end means the partial file is already complete.
-# The body is read at no more than the policy's `max_download_rate`. With
+# The body is read at no more than the policy's `max_download_rate`, what
+# remains of a stopped request excepted (`_guarded`). With
 # `download_connections > 1`, once a 206 has named the total length the rest
 # is fetched on that many connections (`_download_parallel!`). Progress is
 # logged every `progress_s` seconds.

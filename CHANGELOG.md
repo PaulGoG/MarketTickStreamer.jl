@@ -32,8 +32,8 @@ Notable changes to MarketTickStreamer.jl. The format follows
   retries, on one connection as on several: it wrote nothing, but kept sending
   requests to a host that was refusing them. A stopped attempt, and every
   connection of a stopped or failed parallel transfer, now ends at its next
-  try; a request already in flight runs to its end and writes nothing more to
-  the partial file.
+  try; a request already in flight is left to end on its own and writes
+  nothing more to the partial file.
 - An IEX System Event shorter than the 10 bytes the TOPS and DEEP
   specifications define was taken as End of Messages when it carried the
   event code `C`. Such a message now fails the reader with `IntegrityError`,

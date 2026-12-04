@@ -159,11 +159,13 @@ Ctrl-C reaches a capture's start, a backfill or a fetch at once, and the
 request it leaves behind ends on its own: HTTP.jl closes the connection when
 the timeout fires. A stopped download sends no further request: an attempt or a
 connection asleep in a retry's backoff ends when it wakes, and a request
-already in flight runs to its end and writes nothing more to the partial file.
-The stop waits for a write in progress, through further interrupts, so that
-nothing reaches the partial file once the call has ended; as for a capture,
-where that write never returns Ctrl-C does not end the call and SIGTERM does. A
-capture started in a task of its own
+already in flight is left to end on its own and writes nothing more to the
+partial file. On one connection HTTP.jl reads what remains of that response,
+outside the rate cap, unless the host closes the connection after it. The stop
+waits for a write in progress, through further interrupts, so that nothing
+reaches the partial file once the call has ended; as for a capture, where that
+write never returns Ctrl-C does not end the call and SIGTERM does. A capture
+started in a task of its own
 (`Threads.@spawn run_stream(cfg)`) is not the one Ctrl-C reaches. Started with
 `--threads=1` or `--threads=N,0`, the session's tasks share the first thread,
 and where the interrupt lands decides what it does:
@@ -182,7 +184,8 @@ and where the interrupt lands decides what it does:
   a backfill page), it is lost: the request runs on to its read timeout and is
   retried, and when the retry succeeds the call goes on as if Ctrl-C had not
   been pressed. Taken by a task of a download, it is lost or held until the
-  chunk in flight has arrived;
+  chunk in flight has arrived. With `--threads=N,0` it can be lost before the
+  response has begun as well;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
   lock.
