@@ -314,17 +314,27 @@ end
         @test rd.feed == "DEEP1.0" && rd.truncated && rd.prints == 1
         write(fd, vcat(shb(), idb(), epb(frame(seg_d)), epb(frame(seg_d_end))))
         @test !iex_hist_trades(fd).truncated
-        # a System Event shorter than its 10 bytes is malformed, not an end
-        seg_short = segment(0x8003, 7, 11, [UInt8['S', 'C']])
+        # a System Event shorter than its 10 bytes is malformed, not an end,
+        # whatever its event code and down to the type byte alone; the error
+        # names the file and both lengths
         fs = joinpath(dir, "short_event.pcapng")
-        write(fs, vcat(ng, epb(frame(seg_short))))
-        err = try
-            iex_hist_trades(fs)
-            nothing
-        catch e
-            e
+        for short in (
+            UInt8['S', 'C'],
+            UInt8['S'],
+            UInt8['S', 'O'],
+            vcat(UInt8['S', 'C'], zeros(UInt8, 7)),
+        )
+            write(fs, vcat(ng, epb(frame(segment(0x8003, 7, 11, [short])))))
+            err = try
+                iex_hist_trades(fs)
+                nothing
+            catch e
+                e
+            end
+            @test err isa IntegrityError &&
+                  occursin("short_event.pcapng", err.msg) &&
+                  occursin("of $(length(short)) bytes, expected at least 10", err.msg)
         end
-        @test err isa IntegrityError && occursin("expected at least 10", err.msg)
         all_r = iex_hist_trades(f; tape = Dict("MSFT" => "C"))
         @test [t.id for t in all_r.trades] == [1, 3, 4, 5]
         @test all_r.trades[2] ==
@@ -1114,11 +1124,15 @@ end
             @test size_then == 4
             wait(holder)
             # A stopped attempt sends no further request: a host that keeps
-            # failing sees the try in flight and nothing after it.
+            # failing sees the try in flight and nothing after it. The host
+            # holds its answer until the stop has taken effect, so that the
+            # retry's backoff begins after the stop on any machine.
             fail_port = freeport(9011)
             hits = Threads.Atomic{Int}(0)
+            answer = Base.Event()
             fail_server = HTTP.serve!("127.0.0.1", fail_port; verbose = false) do _
                 Threads.atomic_add!(hits, 1)
+                wait(answer)
                 HTTP.Response(503)
             end
             try
@@ -1137,18 +1151,25 @@ end
                 end
                 @test err isa TaskFailedException &&
                       err.task.exception isa InterruptException
+                notify(answer)
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test hits[] == 1
             finally
+                notify(answer)
                 close(fail_server)
             end
             # The same for a parallel transfer: once the first chunk has named the
-            # length, both connections fail with 503; after the stop neither retries.
+            # length, the requests of both connections are held, and answered 503
+            # after the stop; neither connection asks again.
             pfail_port = freeport(9013)
             phits = Threads.Atomic{Int}(0)
+            panswer = Base.Event()
             pfail_server = HTTP.serve!("127.0.0.1", pfail_port; verbose = false) do _
                 k = Threads.atomic_add!(phits, 1) + 1
-                k == 1 || return HTTP.Response(503)
+                if k > 1
+                    wait(panswer)
+                    return HTTP.Response(503)
+                end
                 HTTP.Response(
                     206,
                     ["Content-Range" => "bytes 0-999/4000", "Content-Length" => "1000"],
@@ -1159,7 +1180,7 @@ end
                 caller = @async MarketTickStreamer._download_resumable(
                     "http://127.0.0.1:$pfail_port/x",
                     joinpath(dir, "stopped-parallel.bin"),
-                    MarketTickStreamer.RestPolicy(1, 1, 1; download_connections = 2);
+                    MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 2);
                     chunk_bytes = 1000,
                 )
                 @test timedwait(() -> phits[] >= 3, 30.0) === :ok
@@ -1172,10 +1193,54 @@ end
                 end
                 @test err isa TaskFailedException &&
                       err.task.exception isa InterruptException
+                notify(panswer)
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test phits[] == 3
             finally
+                notify(panswer)
                 close(pfail_server)
+            end
+            # A connection that fails for good stops the retries of the others. Of
+            # three connections one is refused (400), once the requests of all
+            # three are at the host; the other two are answered 503 after the
+            # transfer has failed, and neither asks again.
+            qfail_port = freeport(9015)
+            qhits = Threads.Atomic{Int}(0)
+            qanswer = Base.Event()
+            qfail_server = HTTP.serve!("127.0.0.1", qfail_port; verbose = false) do req
+                k = Threads.atomic_add!(qhits, 1) + 1
+                k == 1 && return HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-999/4000", "Content-Length" => "1000"],
+                    zeros(UInt8, 1000),
+                )
+                if HTTP.header(req, "Range") == "bytes=1000-1999"
+                    timedwait(() -> qhits[] >= 4, 30.0)
+                    return HTTP.Response(400)
+                end
+                wait(qanswer)
+                HTTP.Response(503)
+            end
+            try
+                err = try
+                    MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$qfail_port/x",
+                        joinpath(dir, "failed-parallel.bin"),
+                        MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 3);
+                        chunk_bytes = 1000,
+                    )
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa VendorError && occursin("with status 400", err.msg)
+                @test qhits[] == 4
+                notify(qanswer)
+                sleep(2.5)                  # past the first backoff, 1.5 s at most
+                @test qhits[] == 4
+            finally
+                notify(qanswer)
+                close(qfail_server)
             end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only

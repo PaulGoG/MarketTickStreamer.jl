@@ -307,23 +307,27 @@ end
     # bounded, so that a call that never runs `f` fails instead of hanging
     @test timedwait(() -> started[], 10.0) === :ok
     schedule(caller, InterruptException(); error = true)
-    t = @elapsed err = try
+    # bounded as well: a call that held the interrupt back until `f` returned
+    # fails here instead of hanging the suite
+    t = @elapsed ended = timedwait(() -> istaskdone(caller), 10.0)
+    @test ended === :ok && t < 1.0
+    @test !done[]
+    notify(release)
+    err = try
         fetch(caller)
         nothing
     catch e
         e
     end
     @test err isa TaskFailedException && err.task.exception isa InterruptException
-    @test t < 1.0
-    @test !done[]
-    notify(release)
     for _ in 1:50
         done[] && break
         sleep(0.02)
     end
     @test done[]
     # A lock taken through interrupts: the interrupt is held back until the lock
-    # is free, the body runs, and the interrupt is thrown after the release.
+    # is free, the body runs with the lock held (`ran` records that), and the
+    # interrupt is thrown after the release.
     l = ReentrantLock()
     held = Base.Event()
     release = Base.Event()
@@ -333,7 +337,8 @@ end
     end
     wait(held)
     ran = Threads.Atomic{Bool}(false)
-    waiter = @async MarketTickStreamer._lock_through_interrupts(() -> (ran[] = true), l)
+    waiter =
+        @async MarketTickStreamer._lock_through_interrupts(() -> (ran[] = islocked(l)), l)
     sleep(0.2)
     schedule(waiter, InterruptException(); error = true)
     sleep(0.2)
