@@ -1143,6 +1143,9 @@ end
                 )
                 @test timedwait(() -> hits[] >= 1, 30.0) === :ok
                 schedule(caller, InterruptException(); error = true)
+                # bounded: a stop that waited for the request in flight fails here
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                notify(answer)
                 err = try
                     fetch(caller)
                     nothing
@@ -1151,7 +1154,6 @@ end
                 end
                 @test err isa TaskFailedException &&
                       err.task.exception isa InterruptException
-                notify(answer)
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test hits[] == 1
             finally
@@ -1185,6 +1187,8 @@ end
                 )
                 @test timedwait(() -> phits[] >= 3, 30.0) === :ok
                 schedule(caller, InterruptException(); error = true)
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                notify(panswer)
                 err = try
                     fetch(caller)
                     nothing
@@ -1193,7 +1197,6 @@ end
                 end
                 @test err isa TaskFailedException &&
                       err.task.exception isa InterruptException
-                notify(panswer)
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test phits[] == 3
             finally
