@@ -153,15 +153,15 @@ meant for the caller. While the response has yet to begin, it passes the
 interrupt on at once. Taken while the body of a request read whole arrives (the
 clock call, a backfill page), the interrupt is lost: the request runs on to its
 read timeout and is retried, and a retry that succeeds lets the call return as
-if Ctrl-C had not been pressed. Taken during a download, it is lost or held
-until the chunk in flight has arrived. With the requests in the default pool,
+if Ctrl-C had not been pressed. Taken while the body of a download arrives, it
+ends the download at once. With the requests in the default pool,
 Ctrl-C reaches a capture's start, a backfill or a fetch at once, and the
 request it leaves behind ends on its own: HTTP.jl closes the connection when
-the timeout fires. A stopped download sends no further request: an attempt or a
-connection asleep in a retry's backoff ends when it wakes, and a request
-already in flight is left to end on its own and writes nothing more to the
-partial file. On one connection HTTP.jl reads what remains of that response,
-outside the rate cap, unless the host closes the connection after it. The stop
+the timeout fires. A stopped download sends no further request, and an attempt
+or a connection waiting out a retry's backoff ends within a tenth of a second.
+Its request in flight writes nothing more to the partial file and closes its
+connection when the next block of the response arrives, on one connection as
+on several; one whose host has gone silent ends at its read timeout. The stop
 waits for a write in progress, through further interrupts, so that nothing
 reaches the partial file once the call has ended; as for a capture, where that
 write never returns Ctrl-C does not end the call and SIGTERM does. A capture
@@ -183,9 +183,10 @@ and where the interrupt lands decides what it does:
   Taken by the task reading the body of a request read whole (the clock call,
   a backfill page), it is lost: the request runs on to its read timeout and is
   retried, and when the retry succeeds the call goes on as if Ctrl-C had not
-  been pressed. Taken by a task of a download, it is lost or held until the
-  chunk in flight has arrived. With `--threads=N,0` it can be lost before the
-  response has begun as well;
+  been pressed. Taken while the body of a download arrives, it ends the
+  download at once. With `--threads=N,0` it can be lost before the response
+  has begun as well: the task reading the response takes it, and the request
+  runs on to its read timeout;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
   lock.

@@ -6,6 +6,39 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A stopped vendor download ends its request in flight: the request closes its
+  connection when the next block of the response arrives, on one connection as
+  on several. Until now HTTP.jl first read what remained of the chunk, outside
+  `max_download_mb_s`, and on several connections each one fetched its chunk
+  to the end into memory that was then dropped. A request whose host has gone
+  silent still ends at its read timeout.
+- Without an interactive thread (`--threads=1`, `--threads=N,0`), Ctrl-C while
+  the body of a download arrives ends the download at once. Under
+  `--threads=1` it was held until the chunk in flight had arrived.
+
+### Fixed
+- An attempt or a connection of a stopped download that was waiting out a
+  retry's backoff went on waiting, up to ten minutes under a host's
+  `Retry-After`; it now ends within a tenth of a second. A try in flight that
+  failed after the stop logged "retrying" although no retry followed.
+- Three windows of a few instructions each, in which an interrupt signal left
+  work behind, are closed. Delivered right after a stop had taken the lock of
+  a download's writes, the signal left that lock held; delivered while a
+  parallel download recorded its end, it could cut the record short and leave
+  the connections waiting with the chunks they held; delivered between the
+  start of a download attempt and the wait for it, it left the attempt running
+  and writing after the call had ended. The signal is now held back until the
+  lock is released and the record complete, and an attempt is started inside
+  the handler that stops it.
+- A request left running after its try had timed out could act once more had
+  its response arrived half a second late or later: on several connections by
+  adding bytes to a chunk after the retry had read where to resume, on one by
+  marking the file as absent or complete on the strength of the abandoned
+  response. Neither was observed. Each try now writes and concludes under a
+  guard of its own, as a try on one connection has written to the partial
+  file since 2.4.0.
+
 ## [2.4.1] - 2026-12-05
 
 Corrections to Ctrl-C during REST requests and vendor downloads, and one to
