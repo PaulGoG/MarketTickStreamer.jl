@@ -256,6 +256,83 @@ end
         throw(HTTP.RequestError(HTTP.Request("GET", "/x"), InterruptException()))
     end
     @test calls[] == 1
+    # Under a `stopped` predicate no try begins once it is true.
+    calls = Ref(0)
+    @test_throws InterruptException MarketTickStreamer._with_retry(
+        MarketTickStreamer.RestPolicy(1, 1, 3);
+        stopped = () -> true,
+    ) do
+        calls[] += 1
+    end
+    @test calls[] == 0
+    # A failure that would be retried is not once the predicate is true, and
+    # leaves no record.
+    calls = Ref(0)
+    flag = Threads.Atomic{Bool}(false)
+    logger = Test.TestLogger()
+    err = try
+        Base.CoreLogging.with_logger(logger) do
+            MarketTickStreamer._with_retry(
+                MarketTickStreamer.RestPolicy(1, 1, 3);
+                stopped = () -> flag[],
+            ) do
+                calls[] += 1
+                flag[] = true
+                throw(Base.IOError("broken", 0))
+            end
+        end
+    catch e
+        e
+    end
+    @test err isa InterruptException && calls[] == 1 && isempty(logger.logs)
+    # A failure that is not retried is thrown as raised, stopped or not.
+    flag = Threads.Atomic{Bool}(false)
+    @test_throws ArgumentError MarketTickStreamer._with_retry(
+        MarketTickStreamer.RestPolicy(1, 1, 3);
+        stopped = () -> flag[],
+    ) do
+        flag[] = true
+        throw(ArgumentError("refused"))
+    end
+    # While the predicate is false the schedule is the usual one: one retry,
+    # one record.
+    calls = Ref(0)
+    logger = Test.TestLogger()
+    value = Base.CoreLogging.with_logger(logger) do
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> false,
+        ) do
+            (calls[] += 1) == 1 && throw(Base.IOError("broken", 0))
+            :value
+        end
+    end
+    @test value === :value && calls[] == 2 && length(logger.logs) == 1
+    # A backoff under way ends with the stop: 30 s of Retry-After are not
+    # waited out.
+    calls = Ref(0)
+    flag = Threads.Atomic{Bool}(false)
+    waiter = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        @async MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> flag[],
+        ) do
+            calls[] += 1
+            throw(
+                HTTP.StatusError(
+                    429,
+                    "GET",
+                    "/x",
+                    HTTP.Response(429, ["Retry-After" => "30"]),
+                ),
+            )
+        end
+    end
+    sleep(0.5)
+    @test !istaskdone(waiter)
+    flag[] = true
+    @test timedwait(() -> istaskdone(waiter), 5.0) === :ok
+    @test waiter.exception isa InterruptException && calls[] == 1
     # A chunk's timeout: the policy's timeout plus 1.25 times the transfer
     # at the slower of 50 kB/s and the cap, 30 + ceil(1.25 × 5) s here.
     @test MarketTickStreamer._chunk_timeout(
@@ -357,6 +434,50 @@ end
     wait(holder)
     @test MarketTickStreamer._lock_through_interrupts(() -> :value, ReentrantLock()) ===
           :value
+    # A failure of the body is thrown as raised, the lock released; an
+    # interrupt the body throws itself is thrown on, the body having run once.
+    l = ReentrantLock()
+    @test_throws ArgumentError MarketTickStreamer._lock_through_interrupts(
+        () -> throw(ArgumentError("refused")),
+        l,
+    )
+    @test !islocked(l)
+    runs = Ref(0)
+    @test_throws InterruptException MarketTickStreamer._lock_through_interrupts(
+        () -> (runs[] += 1; throw(InterruptException())),
+        l,
+    )
+    @test runs[] == 1 && !islocked(l)
+    # The lock of a condition, as a parallel download takes it.
+    c = Threads.Condition()
+    @test MarketTickStreamer._lock_through_interrupts(() -> islocked(c), c) === true
+    @test !islocked(c)
+    # Two interrupts while the lock is awaited: both are held back, and the
+    # body runs once.
+    l = ReentrantLock()
+    held = Base.Event()
+    release = Base.Event()
+    holder = Threads.@spawn lock(l) do
+        notify(held)
+        wait(release)
+    end
+    wait(held)
+    runs = Threads.Atomic{Int}(0)
+    waiter = @async MarketTickStreamer._lock_through_interrupts(
+        () -> Threads.atomic_add!(runs, 1),
+        l,
+    )
+    for _ in 1:2
+        sleep(0.2)
+        schedule(waiter, InterruptException(); error = true)
+    end
+    sleep(0.2)
+    @test !istaskdone(waiter) && runs[] == 0
+    notify(release)
+    @test timedwait(() -> istaskdone(waiter), 10.0) === :ok
+    @test waiter.exception isa InterruptException
+    @test runs[] == 1 && !islocked(l)
+    wait(holder)
 end
 
 @testset "logging is scoped to the session" begin

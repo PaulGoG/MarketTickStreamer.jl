@@ -1103,9 +1103,8 @@ end
                 open(io -> write(io, b"late"), partial, "a")
             end
             wait(entered)
-            attempt = Threads.@spawn wait(release)
             caller = @async try
-                MarketTickStreamer._await_attempt(attempt, g)
+                MarketTickStreamer._await_attempt(() -> wait(release), g)
                 (:returned, filesize(partial))
             catch e
                 (e, filesize(partial))
@@ -1123,6 +1122,47 @@ end
             @test ended isa InterruptException
             @test size_then == 4
             wait(holder)
+            # An attempt runs in a task of the default pool. Its failure is thrown
+            # as raised, the guard stopped first.
+            g = MarketTickStreamer._WriteGuard()
+            pool = Ref(:none)
+            @test MarketTickStreamer._await_attempt(
+                () -> (pool[] = Threads.threadpool(current_task())),
+                g,
+            ) === nothing
+            @test pool[] === :default && !MarketTickStreamer._stopped(g)
+            @test_throws ArgumentError MarketTickStreamer._await_attempt(
+                () -> throw(ArgumentError("refused")),
+                g,
+            )
+            @test MarketTickStreamer._stopped(g)
+            # Under a stopped guard a chunk's body is refused, and a chunk is not
+            # asked for: nothing listens on the port, and no connection is tried.
+            g = MarketTickStreamer._WriteGuard()
+            into = IOBuffer()
+            @test MarketTickStreamer._paced_copy!(
+                into,
+                IOBuffer(b"body"),
+                Inf;
+                guard = g,
+            ) == 4
+            @test take!(into) == b"body"
+            MarketTickStreamer._stop!(g)
+            @test_throws InterruptException MarketTickStreamer._paced_copy!(
+                into,
+                IOBuffer(b"body"),
+                Inf;
+                guard = g,
+            )
+            @test position(into) == 0
+            @test_throws InterruptException MarketTickStreamer._fetch_range(
+                "http://127.0.0.1:$(freeport(9019))/x",
+                Int64(0),
+                Int64(9),
+                MarketTickStreamer.RestPolicy(1, 1, 0),
+                Inf;
+                guard = g,
+            )
             # A stopped attempt sends no further request: a host that keeps
             # failing sees the try in flight and nothing after it. The host
             # holds its answer until the stop has taken effect, so that the
@@ -1135,12 +1175,15 @@ end
                 wait(answer)
                 HTTP.Response(503)
             end
+            stop_log = Test.TestLogger()
             try
-                caller = @async MarketTickStreamer._download_resumable(
-                    "http://127.0.0.1:$fail_port/x",
-                    joinpath(dir, "stopped.bin"),
-                    MarketTickStreamer.RestPolicy(1, 1, 1),
-                )
+                caller = Base.CoreLogging.with_logger(stop_log) do
+                    @async MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$fail_port/x",
+                        joinpath(dir, "stopped.bin"),
+                        MarketTickStreamer.RestPolicy(1, 1, 1),
+                    )
+                end
                 @test timedwait(() -> hits[] >= 1, 30.0) === :ok
                 schedule(caller, InterruptException(); error = true)
                 # bounded: a stop that waited for the request in flight fails here
@@ -1156,6 +1199,8 @@ end
                       err.task.exception isa InterruptException
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test hits[] == 1
+                # answered 503 after the stop, the try in flight announced no retry
+                @test !any(r -> occursin("retrying", string(r.message)), stop_log.logs)
             finally
                 notify(answer)
                 close(fail_server)
@@ -1178,13 +1223,16 @@ end
                     zeros(UInt8, 1000),
                 )
             end
+            pstop_log = Test.TestLogger()
             try
-                caller = @async MarketTickStreamer._download_resumable(
-                    "http://127.0.0.1:$pfail_port/x",
-                    joinpath(dir, "stopped-parallel.bin"),
-                    MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 2);
-                    chunk_bytes = 1000,
-                )
+                caller = Base.CoreLogging.with_logger(pstop_log) do
+                    @async MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$pfail_port/x",
+                        joinpath(dir, "stopped-parallel.bin"),
+                        MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 2);
+                        chunk_bytes = 1000,
+                    )
+                end
                 @test timedwait(() -> phits[] >= 3, 30.0) === :ok
                 schedule(caller, InterruptException(); error = true)
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
@@ -1199,6 +1247,7 @@ end
                       err.task.exception isa InterruptException
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test phits[] == 3
+                @test !any(r -> occursin("retrying", string(r.message)), pstop_log.logs)
             finally
                 notify(panswer)
                 close(pfail_server)
@@ -1224,14 +1273,22 @@ end
                 wait(qanswer)
                 HTTP.Response(503)
             end
+            qstop_log = Test.TestLogger()
             try
                 err = try
-                    MarketTickStreamer._download_resumable(
-                        "http://127.0.0.1:$qfail_port/x",
-                        joinpath(dir, "failed-parallel.bin"),
-                        MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 3);
-                        chunk_bytes = 1000,
-                    )
+                    Base.CoreLogging.with_logger(qstop_log) do
+                        MarketTickStreamer._download_resumable(
+                            "http://127.0.0.1:$qfail_port/x",
+                            joinpath(dir, "failed-parallel.bin"),
+                            MarketTickStreamer.RestPolicy(
+                                30,
+                                1,
+                                1;
+                                download_connections = 3,
+                            );
+                            chunk_bytes = 1000,
+                        )
+                    end
                     nothing
                 catch e
                     e
@@ -1241,9 +1298,154 @@ end
                 notify(qanswer)
                 sleep(2.5)                  # past the first backoff, 1.5 s at most
                 @test qhits[] == 4
+                @test !any(r -> occursin("retrying", string(r.message)), qstop_log.logs)
             finally
                 notify(qanswer)
                 close(qfail_server)
+            end
+            # A stopped download ends its request in flight: the host, sending
+            # 400 kB in pieces over five seconds, finds the connection closed
+            # instead of sending them all.
+            cut_port = freeport(9021)
+            cut_sent = Threads.Atomic{Int}(0)
+            cut_whole = Threads.Atomic{Int}(0)
+            cut_closed = Threads.Atomic{Int}(0)
+            cut_server = HTTP.serve!(
+                "127.0.0.1",
+                cut_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(http, "Content-Range" => "bytes 0-399999/400000")
+                HTTP.setheader(http, "Content-Length" => "400000")
+                HTTP.startwrite(http)
+                try
+                    for _ in 1:100
+                        write(http, zeros(UInt8, 4000))
+                        Threads.atomic_add!(cut_sent, 4000)
+                        sleep(0.05)
+                    end
+                    Threads.atomic_add!(cut_whole, 1)
+                catch
+                    Threads.atomic_add!(cut_closed, 1)
+                end
+            end
+            try
+                cut_partial = joinpath(dir, "cut.bin.partial")
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$cut_port/x",
+                    joinpath(dir, "cut.bin"),
+                    MarketTickStreamer.RestPolicy(30, 1, 0),
+                )
+                @test timedwait(
+                    () -> isfile(cut_partial) && filesize(cut_partial) >= 8000,
+                    30.0;
+                    pollint = 0.02,
+                ) === :ok
+                schedule(caller, InterruptException(); error = true)
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                @test caller.exception isa InterruptException
+                kept = filesize(cut_partial)
+                # bounded past the five seconds a host left to send everything takes
+                @test timedwait(() -> cut_whole[] + cut_closed[] == 1, 10.0) === :ok
+                @test cut_closed[] == 1 && cut_whole[] == 0 && cut_sent[] < 400_000
+                @test filesize(cut_partial) == kept
+            finally
+                close(cut_server)
+            end
+            # The same on two connections: once the first chunk has named the
+            # length, the hosts of both chunks in flight find their connections
+            # closed, and no third chunk is asked for.
+            pcut_port = freeport(9023)
+            pcut_begun = Threads.Atomic{Int}(0)
+            pcut_whole = Threads.Atomic{Int}(0)
+            pcut_closed = Threads.Atomic{Int}(0)
+            pcut_server = HTTP.serve!(
+                "127.0.0.1",
+                pcut_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                lo, hi = split(split(HTTP.header(http.message, "Range", ""), '=')[2], '-')
+                from, to = parse(Int, lo), parse(Int, hi)
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(http, "Content-Range" => "bytes $from-$to/400000")
+                HTTP.setheader(http, "Content-Length" => string(to - from + 1))
+                HTTP.startwrite(http)
+                if from == 0
+                    write(http, zeros(UInt8, to - from + 1))
+                    return nothing
+                end
+                Threads.atomic_add!(pcut_begun, 1)
+                try
+                    for _ in 1:25
+                        write(http, zeros(UInt8, 4000))
+                        sleep(0.2)
+                    end
+                    Threads.atomic_add!(pcut_whole, 1)
+                catch
+                    Threads.atomic_add!(pcut_closed, 1)
+                end
+            end
+            try
+                pcut_partial = joinpath(dir, "pcut.bin.partial")
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$pcut_port/x",
+                    joinpath(dir, "pcut.bin"),
+                    MarketTickStreamer.RestPolicy(30, 1, 0; download_connections = 2);
+                    chunk_bytes = 100_000,
+                )
+                @test timedwait(() -> pcut_begun[] >= 2, 30.0) === :ok
+                sleep(0.5)
+                schedule(caller, InterruptException(); error = true)
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                @test caller.exception isa InterruptException
+                @test timedwait(() -> pcut_whole[] + pcut_closed[] == 2, 10.0) === :ok
+                @test pcut_closed[] == 2 && pcut_whole[] == 0
+                @test pcut_begun[] == 2
+                @test filesize(pcut_partial) == 100_000
+            finally
+                close(pcut_server)
+            end
+            # What a response's head said of the file stands when its body's
+            # connection fails after the last byte: the retry is answered 416, and
+            # the headers returned are those of the 206.
+            head_port = freeport(9025)
+            head_hits = Threads.Atomic{Int}(0)
+            head_server = HTTP.serve!(
+                "127.0.0.1",
+                head_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                if Threads.atomic_add!(head_hits, 1) == 0
+                    HTTP.setstatus(http, 206)
+                    HTTP.setheader(http, "Content-Range" => "bytes 0-999/1000")
+                    HTTP.setheader(http, "X-Sum" => "abc")
+                    HTTP.startwrite(http)
+                    write(http, payload[1:1000])
+                    close(http.stream)
+                    return nothing
+                end
+                HTTP.setstatus(http, 416)
+                HTTP.startwrite(http)
+                return nothing
+            end
+            try
+                hp = joinpath(dir, "head.bin")
+                r = MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$head_port/x",
+                    hp,
+                    MarketTickStreamer.RestPolicy(10, 5, 2),
+                )
+                @test r.found && read(hp) == payload[1:1000] && head_hits[] == 2
+                @test any(
+                    h -> lowercase(h.first) == "x-sum" && h.second == "abc",
+                    r.headers,
+                )
+            finally
+                close(head_server)
             end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
