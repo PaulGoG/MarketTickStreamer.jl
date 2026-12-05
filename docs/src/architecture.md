@@ -158,10 +158,11 @@ ends the download at once. With the requests in the default pool,
 Ctrl-C reaches a capture's start, a backfill or a fetch at once, and the
 request it leaves behind ends on its own: HTTP.jl closes the connection when
 the timeout fires. A stopped download sends no further request, and an attempt
-or a connection waiting out a retry's backoff ends within a tenth of a second.
-Its request in flight writes nothing more to the partial file and closes its
-connection when the next block of the response arrives, on one connection as
-on several; one whose host has gone silent ends at its read timeout. The stop
+or a connection waiting out a retry's backoff ends within about a tenth of a
+second. Its request in flight writes nothing more to the partial file and
+closes its connection when the next block of the response arrives, on one
+connection as on several; one whose host has gone silent ends at its read
+timeout. The stop
 waits for a write in progress, through further interrupts, so that nothing
 reaches the partial file once the call has ended; as for a capture, where that
 write never returns Ctrl-C does not end the call and SIGTERM does. A capture

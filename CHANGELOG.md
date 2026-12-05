@@ -20,17 +20,16 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ### Fixed
 - An attempt or a connection of a stopped download that was waiting out a
   retry's backoff went on waiting, up to ten minutes under a host's
-  `Retry-After`; it now ends within a tenth of a second. A try in flight that
-  failed after the stop logged "retrying" although no retry followed.
-- Three windows of a few instructions each, in which an interrupt signal left
-  work behind, are closed. Delivered right after a stop had taken the lock of
-  a download's writes, the signal left that lock held; delivered while a
-  parallel download recorded its end, it could cut the record short and leave
-  the connections waiting with the chunks they held; delivered between the
-  start of a download attempt and the wait for it, it left the attempt running
-  and writing after the call had ended. The signal is now held back until the
-  lock is released and the record complete, and an attempt is started inside
-  the handler that stops it.
+  `Retry-After`; it now ends within about a tenth of a second. A try in flight
+  that failed after the stop logged "retrying" although no retry followed.
+- Three windows of a few instructions each are closed, in which an interrupt
+  signal could leave work behind: right after a stop had taken the lock of a
+  download's writes, the lock stayed held; while a parallel download recorded
+  its end, the record could be cut short, leaving the connections waiting with
+  the chunks they held; between the start of a download attempt and the wait
+  for it, the attempt went on running and writing after the call had ended.
+  The signal is now held back until the lock is released and the record
+  complete, and an attempt is started inside the handler that stops it.
 - A request left running after its try had timed out could act once more had
   its response arrived half a second late or later: on several connections by
   adding bytes to a chunk after the retry had read where to resume, on one by
