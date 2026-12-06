@@ -423,26 +423,36 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     @test timedwait(() -> istaskdone(waiter), 5.0) === :ok
     @test waiter.exception isa InterruptException && calls[] == 1
     # A Retry-After shorter than the predicate's poll is waited one poll, not
-    # the schedule's delay of half a second or more.
-    calls = Ref(0)
-    t0 = time()
-    value = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
-        MarketTickStreamer._with_retry(
-            MarketTickStreamer.RestPolicy(1, 1, 3);
-            stopped = () -> false,
-        ) do
-            (calls[] += 1) == 1 && throw(
-                HTTP.StatusError(
-                    429,
-                    "GET",
-                    "/x",
-                    HTTP.Response(429, ["Retry-After" => "0"]),
-                ),
-            )
-            :value
+    # the schedule's delay of half a second or more. The wait is timed from
+    # the failed try to the return, on the second of two passes: the first
+    # compiles.
+    waited = Inf
+    for _ in 1:2
+        calls = Ref(0)
+        failed_at = Ref(0.0)
+        value = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+            MarketTickStreamer._with_retry(
+                MarketTickStreamer.RestPolicy(1, 1, 3);
+                stopped = () -> false,
+            ) do
+                if (calls[] += 1) == 1
+                    failed_at[] = time()
+                    throw(
+                        HTTP.StatusError(
+                            429,
+                            "GET",
+                            "/x",
+                            HTTP.Response(429, ["Retry-After" => "0"]),
+                        ),
+                    )
+                end
+                :value
+            end
         end
+        waited = time() - failed_at[]
+        @test value === :value && calls[] == 2
     end
-    @test value === :value && calls[] == 2 && time() - t0 < 0.5
+    @test waited < 0.5
     # A failure thrown into a task that waits out a backoff is passed on as
     # raised and not retried, transient though it is.
     calls = Ref(0)
@@ -464,7 +474,8 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     end
     sleep(0.5)
     @test !istaskdone(waiter)
-    schedule(waiter, Base.IOError("thrown into the backoff", 0); error = true)
+    istaskdone(waiter) ||
+        schedule(waiter, Base.IOError("thrown into the backoff", 0); error = true)
     @test timedwait(() -> istaskdone(waiter), 5.0) === :ok
     @test waiter.exception isa Base.IOError && calls[] == 1
     # A chunk's timeout: the policy's timeout plus 1.25 times the transfer
@@ -517,7 +528,7 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     end
     # bounded, so that a call that never runs `f` fails instead of hanging
     @test timedwait(() -> started[], 10.0) === :ok
-    schedule(caller, InterruptException(); error = true)
+    istaskdone(caller) || schedule(caller, InterruptException(); error = true)
     # bounded as well: a call that held the interrupt back until `f` returned
     # fails here instead of hanging the suite
     t = @elapsed ended = timedwait(() -> istaskdone(caller), 10.0)
@@ -551,7 +562,7 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     waiter =
         @async MarketTickStreamer._lock_through_interrupts(() -> (ran[] = islocked(l)), l)
     sleep(0.2)
-    schedule(waiter, InterruptException(); error = true)
+    istaskdone(waiter) || schedule(waiter, InterruptException(); error = true)
     sleep(0.2)
     @test !istaskdone(waiter) && !ran[]
     notify(release)
@@ -598,7 +609,7 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     )
     for _ in 1:2
         sleep(0.2)
-        schedule(waiter, InterruptException(); error = true)
+        istaskdone(waiter) || schedule(waiter, InterruptException(); error = true)
     end
     sleep(0.2)
     @test !istaskdone(waiter) && runs[] == 0
@@ -624,7 +635,7 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         throw(ArgumentError("refused"))
     end
     sleep(0.2)
-    schedule(waiter, InterruptException(); error = true)
+    istaskdone(waiter) || schedule(waiter, InterruptException(); error = true)
     sleep(0.2)
     @test !istaskdone(waiter) && runs[] == 0
     notify(release)

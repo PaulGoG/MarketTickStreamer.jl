@@ -947,7 +947,7 @@ end
                 chunk_bytes = 1 << 20,
             )
             sleep(7.0)
-            schedule(caller, InterruptException(); error = true)
+            istaskdone(caller) || schedule(caller, InterruptException(); error = true)
             t = @elapsed err = try
                 fetch(caller)
                 nothing
@@ -974,7 +974,7 @@ end
                 chunk_bytes = 1 << 20,
             )
             sleep(2.0)
-            schedule(caller, InterruptException(); error = true)
+            istaskdone(caller) || schedule(caller, InterruptException(); error = true)
             t = @elapsed err = try
                 fetch(caller)
                 nothing
@@ -1033,7 +1033,7 @@ end
                     () -> isfile(smp * ".partial") && filesize(smp * ".partial") >= 40_000,
                     30.0,
                 )
-                schedule(caller, InterruptException(); error = true)
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
                 err = try
                     fetch(caller)
                     nothing
@@ -1074,7 +1074,7 @@ end
             wait(held)
             stopper = @async MarketTickStreamer._stop!(g)
             sleep(0.2)
-            schedule(stopper, InterruptException(); error = true)
+            istaskdone(stopper) || schedule(stopper, InterruptException(); error = true)
             sleep(0.2)
             # the interrupt is held back while the lock is awaited
             @test !istaskdone(stopper)
@@ -1183,7 +1183,7 @@ end
                     )
                 end
                 @test timedwait(() -> hits[] >= 1, 30.0) === :ok
-                schedule(caller, InterruptException(); error = true)
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
                 # bounded: a stop that waited for the request in flight fails here
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
                 notify(answer)
@@ -1232,7 +1232,7 @@ end
                     )
                 end
                 @test timedwait(() -> phits[] >= 3, 30.0) === :ok
-                schedule(caller, InterruptException(); error = true)
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
                 notify(panswer)
                 err = try
@@ -1343,13 +1343,17 @@ end
                     30.0;
                     pollint = 0.02,
                 ) === :ok
-                schedule(caller, InterruptException(); error = true)
+                cut_at_stop = cut_sent[]
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
                 @test caller.exception isa InterruptException
                 kept = filesize(cut_partial)
                 # bounded past the five seconds a host left to send everything takes
                 @test timedwait(() -> cut_whole[] + cut_closed[] == 1, 10.0) === :ok
-                @test cut_closed[] == 1 && cut_whole[] == 0 && cut_sent[] < 400_000
+                # Two pieces reach the socket after the stop, the one in flight and
+                # the one that draws the reset; five allow for a slow runner.
+                @test cut_closed[] == 1 && cut_whole[] == 0
+                @test cut_sent[] - cut_at_stop <= 20_000
                 @test filesize(cut_partial) == kept
             finally
                 close(cut_server)
@@ -1402,11 +1406,14 @@ end
                 )
                 @test timedwait(() -> pcut_begun[] >= 2, 30.0) === :ok
                 sleep(0.5)
-                schedule(caller, InterruptException(); error = true)
+                pcut_at_stop = pcut_sent[]
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
                 @test caller.exception isa InterruptException
                 @test timedwait(() -> pcut_whole[] + pcut_closed[] == 2, 10.0) === :ok
-                @test pcut_closed[] == 2 && pcut_whole[] == 0 && pcut_sent[] < 200_000
+                # two pieces per host after the stop, as above; five each allowed
+                @test pcut_closed[] == 2 && pcut_whole[] == 0
+                @test pcut_sent[] - pcut_at_stop <= 40_000
                 @test pcut_begun[] == 2
                 @test filesize(pcut_partial) == 100_000
             finally
