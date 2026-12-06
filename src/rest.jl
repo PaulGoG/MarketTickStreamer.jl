@@ -257,7 +257,9 @@ const LOCK_POLL_S = 0.001
 # `f()` short. The deferral belongs to the thread, not to the task: `f` must
 # not block. An `InterruptException` that `f()` throws itself is thrown on.
 # When `f()` fails otherwise, an interrupt taken while `l` was awaited, or a
-# signal held back while `f()` ran, is thrown in place of that failure.
+# signal held back while `f()` ran, is thrown in place of that failure. Julia's
+# forced interrupt, which several signals in quick succession bring about
+# while the first is still undelivered, is not held back.
 function _lock_through_interrupts(f, l)
     interrupt = nothing
     done = Ref(false)                   # `f()` has run and `l` is released
@@ -276,9 +278,9 @@ function _lock_through_interrupts(f, l)
             end
             done[] || sleep(LOCK_POLL_S)
         catch e
-            # A failure does not displace an interrupt taken before it.
+            # A failure of `f()` does not displace an interrupt taken before it.
             e isa InterruptException ||
-                (interrupt === nothing ? rethrow() : throw(interrupt))
+                (done[] && interrupt !== nothing ? throw(interrupt) : rethrow())
             interrupt = e
         end
     end
