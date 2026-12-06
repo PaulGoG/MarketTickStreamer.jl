@@ -422,6 +422,51 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     flag[] = true
     @test timedwait(() -> istaskdone(waiter), 5.0) === :ok
     @test waiter.exception isa InterruptException && calls[] == 1
+    # A Retry-After shorter than the predicate's poll is waited one poll, not
+    # the schedule's delay of half a second or more.
+    calls = Ref(0)
+    t0 = time()
+    value = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> false,
+        ) do
+            (calls[] += 1) == 1 && throw(
+                HTTP.StatusError(
+                    429,
+                    "GET",
+                    "/x",
+                    HTTP.Response(429, ["Retry-After" => "0"]),
+                ),
+            )
+            :value
+        end
+    end
+    @test value === :value && calls[] == 2 && time() - t0 < 0.5
+    # A failure thrown into a task that waits out a backoff is passed on as
+    # raised and not retried, transient though it is.
+    calls = Ref(0)
+    waiter = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        @async MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> false,
+        ) do
+            calls[] += 1
+            throw(
+                HTTP.StatusError(
+                    429,
+                    "GET",
+                    "/x",
+                    HTTP.Response(429, ["Retry-After" => "30"]),
+                ),
+            )
+        end
+    end
+    sleep(0.5)
+    @test !istaskdone(waiter)
+    schedule(waiter, Base.IOError("thrown into the backoff", 0); error = true)
+    @test timedwait(() -> istaskdone(waiter), 5.0) === :ok
+    @test waiter.exception isa Base.IOError && calls[] == 1
     # A chunk's timeout: the policy's timeout plus 1.25 times the transfer
     # at the slower of 50 kB/s and the cap, 30 + ceil(1.25 × 5) s here.
     @test MarketTickStreamer._chunk_timeout(

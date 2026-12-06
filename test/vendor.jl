@@ -1089,14 +1089,15 @@ end
             g = MarketTickStreamer._WriteGuard()
             partial = joinpath(dir, "two-interrupts.bin.partial")
             touch(partial)
-            entered = Base.Event()
+            entered = Threads.Atomic{Bool}(false)
             release = Base.Event()
             holder = Threads.@spawn MarketTickStreamer._guarded(g) do
-                notify(entered)
+                entered[] = true
                 wait(release)
                 open(io -> write(io, b"late"), partial, "a")
             end
-            wait(entered)
+            # bounded: a guard that refused or never ran the write fails here
+            @test timedwait(() -> entered[], 10.0) === :ok
             caller = @async try
                 MarketTickStreamer._await_attempt(() -> wait(release), g)
                 (:returned, filesize(partial))
@@ -1104,10 +1105,12 @@ end
                 (e, filesize(partial))
             end
             sleep(0.3)
-            schedule(caller, InterruptException(); error = true)
+            # a call that has ended already fails the assertions below; an
+            # interrupt scheduled into it would end the testset instead
+            istaskdone(caller) || schedule(caller, InterruptException(); error = true)
             sleep(0.3)
             @test !istaskdone(caller) && MarketTickStreamer._stopped(g)
-            schedule(caller, InterruptException(); error = true)
+            istaskdone(caller) || schedule(caller, InterruptException(); error = true)
             sleep(0.3)
             @test !istaskdone(caller)
             @test filesize(partial) == 0
@@ -1116,7 +1119,7 @@ end
             ended, size_then = istaskdone(caller) ? fetch(caller) : (nothing, -1)
             @test ended isa InterruptException
             @test size_then == 4
-            wait(holder)
+            @test timedwait(() -> istaskdone(holder), 10.0) === :ok
             # An attempt runs in a task of the default pool. Its failure is thrown
             # as raised, the guard stopped first.
             g = MarketTickStreamer._WriteGuard()
@@ -1322,7 +1325,9 @@ end
                         sleep(0.05)
                     end
                     Threads.atomic_add!(cut_whole, 1)
-                catch
+                catch e
+                    # a write to a connection its peer has closed
+                    e isa Base.IOError || rethrow()
                     Threads.atomic_add!(cut_closed, 1)
                 end
             end
@@ -1356,6 +1361,7 @@ end
             pcut_begun = Threads.Atomic{Int}(0)
             pcut_whole = Threads.Atomic{Int}(0)
             pcut_closed = Threads.Atomic{Int}(0)
+            pcut_sent = Threads.Atomic{Int}(0)
             pcut_server = HTTP.serve!(
                 "127.0.0.1",
                 pcut_port;
@@ -1376,10 +1382,13 @@ end
                 try
                     for _ in 1:25
                         write(http, zeros(UInt8, 4000))
+                        Threads.atomic_add!(pcut_sent, 4000)
                         sleep(0.2)
                     end
                     Threads.atomic_add!(pcut_whole, 1)
-                catch
+                catch e
+                    # a write to a connection its peer has closed
+                    e isa Base.IOError || rethrow()
                     Threads.atomic_add!(pcut_closed, 1)
                 end
             end
@@ -1397,7 +1406,7 @@ end
                 @test timedwait(() -> istaskdone(caller), 10.0) === :ok
                 @test caller.exception isa InterruptException
                 @test timedwait(() -> pcut_whole[] + pcut_closed[] == 2, 10.0) === :ok
-                @test pcut_closed[] == 2 && pcut_whole[] == 0
+                @test pcut_closed[] == 2 && pcut_whole[] == 0 && pcut_sent[] < 200_000
                 @test pcut_begun[] == 2
                 @test filesize(pcut_partial) == 100_000
             finally
