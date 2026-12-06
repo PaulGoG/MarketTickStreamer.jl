@@ -8,11 +8,12 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ### Changed
 - A stopped vendor download ends its request in flight: the request closes its
-  connection when the next block of the response arrives, on one connection as
-  on several. Until now HTTP.jl first read what remained of the chunk, outside
-  `max_download_mb_s`, and on several connections each one fetched its chunk
-  to the end into memory that was then dropped. A request whose host has gone
-  silent still ends at its read timeout.
+  connection at its next read of the response, on one connection as on
+  several; under `max_download_mb_s` that read follows the pause the cap
+  imposes for the block read last. Until now HTTP.jl first read what remained
+  of the chunk, outside the cap, and on several connections each one fetched
+  its chunk to the end into memory that was then dropped. A request whose host
+  has gone silent still ends at its read timeout.
 - Without an interactive thread (`--threads=1`, `--threads=N,0`), Ctrl-C while
   the body of a download arrives ends the download at once. Under
   `--threads=1` it was held until the chunk in flight had arrived.
