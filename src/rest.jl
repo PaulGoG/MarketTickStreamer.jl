@@ -255,8 +255,9 @@ const LOCK_POLL_S = 0.001
 # `disable_sigint`, where Julia holds an interrupt signal back until the region
 # ends, so that none parts the taking of the lock from the record of it or cuts
 # `f()` short. The deferral belongs to the thread, not to the task: `f` must
-# not block. An `InterruptException` that `f()` throws itself is thrown on, and
-# a signal held back while `f()` fails is thrown in place of that failure.
+# not block. An `InterruptException` that `f()` throws itself is thrown on.
+# When `f()` fails otherwise, an interrupt taken while `l` was awaited, or a
+# signal held back while `f()` ran, is thrown in place of that failure.
 function _lock_through_interrupts(f, l)
     interrupt = nothing
     done = Ref(false)                   # `f()` has run and `l` is released
@@ -275,7 +276,9 @@ function _lock_through_interrupts(f, l)
             end
             done[] || sleep(LOCK_POLL_S)
         catch e
-            e isa InterruptException || rethrow()
+            # A failure does not displace an interrupt taken before it.
+            e isa InterruptException ||
+                (interrupt === nothing ? rethrow() : throw(interrupt))
             interrupt = e
         end
     end

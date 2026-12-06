@@ -562,6 +562,31 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     @test waiter.exception isa InterruptException
     @test runs[] == 1 && !islocked(l)
     wait(holder)
+    # An interrupt taken while the lock is awaited is not lost to a failure of
+    # the body: it is thrown in place of that failure, the body having run
+    # once.
+    l = ReentrantLock()
+    held = Base.Event()
+    release = Base.Event()
+    holder = Threads.@spawn lock(l) do
+        notify(held)
+        wait(release)
+    end
+    wait(held)
+    runs = Threads.Atomic{Int}(0)
+    waiter = @async MarketTickStreamer._lock_through_interrupts(l) do
+        Threads.atomic_add!(runs, 1)
+        throw(ArgumentError("refused"))
+    end
+    sleep(0.2)
+    schedule(waiter, InterruptException(); error = true)
+    sleep(0.2)
+    @test !istaskdone(waiter) && runs[] == 0
+    notify(release)
+    @test timedwait(() -> istaskdone(waiter), 10.0) === :ok
+    @test waiter.exception isa InterruptException
+    @test runs[] == 1 && !islocked(l)
+    wait(holder)
     # An interrupt signal that arrives right after the lock is taken, or while
     # the body runs, is held back until the body has run and the lock is
     # released: the lock is not left held and the body is not cut short. The
