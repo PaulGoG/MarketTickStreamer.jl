@@ -120,8 +120,9 @@ const STOP_POLL_S = 0.1
 # transport failure is retried with exponential backoff (or the server's
 # Retry-After), anything else propagates at once. Under a `stopped` predicate
 # no try begins once it is true: a failure that would have been retried throws
-# `InterruptException` instead, unlogged, and so does a backoff under way,
-# within `STOP_POLL_S` of the stop.
+# `InterruptException` instead, unlogged, and so does a backoff under way, at
+# its next look at the predicate. A failure that would not have been retried
+# is thrown as raised, stopped or not.
 function _with_retry(f, policy::RestPolicy; stopped = nothing)
     for attempt in 0:policy.max_retries
         _is_stopped(stopped) && throw(InterruptException())
@@ -133,7 +134,6 @@ function _with_retry(f, policy::RestPolicy; stopped = nothing)
             has_wrapped_exception(e, InterruptException) && throw(InterruptException())
             status = e isa HTTP.StatusError && e.status in RETRYABLE_STATUS
             ((status || _transient(e)) && attempt < policy.max_retries) || rethrow()
-            _is_stopped(stopped) && throw(InterruptException())
             ra =
                 status ? tryparse(Float64, HTTP.header(e.response, "Retry-After", "")) :
                 nothing
@@ -148,6 +148,8 @@ function _with_retry(f, policy::RestPolicy; stopped = nothing)
             else
                 min(_backoff_delay(policy.rng, 1.0, attempt, Inf), 60.0)
             end
+            # Stopped, the failure is not retried and no retry is announced.
+            _is_stopped(stopped) && throw(InterruptException())
             if status
                 @warn "REST status $(e.status); retrying" attempt delay =
                     round(delay; digits = 1)
@@ -253,7 +255,8 @@ const LOCK_POLL_S = 0.001
 # `disable_sigint`, where Julia holds an interrupt signal back until the region
 # ends, so that none parts the taking of the lock from the record of it or cuts
 # `f()` short. The deferral belongs to the thread, not to the task: `f` must
-# not block. An `InterruptException` that `f()` throws itself is thrown on.
+# not block. An `InterruptException` that `f()` throws itself is thrown on, and
+# a signal held back while `f()` fails is thrown in place of that failure.
 function _lock_through_interrupts(f, l)
     interrupt = nothing
     done = Ref(false)                   # `f()` has run and `l` is released
@@ -345,8 +348,10 @@ function _closing_on_failure(f, http)
     catch
         try
             close(http)
-        catch
-            # the failure passed on is `f`'s, whatever closing a broken stream meets
+        catch e
+            # The failure passed on is `f`'s, whatever closing a broken stream
+            # meets, an interrupt excepted.
+            e isa InterruptException && rethrow()
         end
         rethrow()
     end
@@ -426,7 +431,7 @@ function _download_resumable(
         # The offset is read inside the retry: a request that failed mid-body
         # has already appended what it received, and the next attempt must
         # continue from there, not from where the failed one started. A
-        # stopped attempt sends no further request (`_with_retry`).
+        # stopped attempt begins no further try (`_with_retry`).
         _await_attempt(guard) do
             _with_retry(apolicy; stopped = () -> _stopped(guard)) do
                 have = isfile(tmp) ? filesize(tmp) : Int64(0)
@@ -550,7 +555,7 @@ end
 # memory held at about `3n` chunks. The rate cap is shared
 # out evenly. The first failure (after the policy's retries) ends the
 # transfer and is rethrown; a request in flight closes its stream at its next
-# block, and no connection sends another.
+# block, and no connection begins another try.
 # `progress` is called with the length of `tmp` after each append.
 #
 # The connections run in the default pool. Julia throws an interrupt in the
@@ -652,8 +657,8 @@ end
 
 # Bytes `a:b` of `url` at no more than `rate` bytes per second, in one Range
 # request retried on the policy's schedule from the last byte received. Only a
-# 206 that starts where asked is accepted. Under a stopped `guard` it sends no
-# further request, and one in flight is refused its next block. Each try
+# 206 that starts where asked is accepted. Under a stopped `guard` it begins no
+# further try, and a request in flight is refused its next block. Each try
 # writes to the chunk's buffer under a guard of its own, stopped when the try
 # ends, as in `_download_resumable`: a request left running after its try timed
 # out adds nothing once the next try has read where to resume.

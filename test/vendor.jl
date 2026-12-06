@@ -1080,14 +1080,8 @@ end
             @test !istaskdone(stopper)
             @test MarketTickStreamer._stopped(g)
             notify(release)
-            @test (
-                try
-                    wait(stopper)
-                    false
-                catch e
-                    e isa TaskFailedException && e.task.exception isa InterruptException
-                end
-            )
+            @test timedwait(() -> istaskdone(stopper), 10.0) === :ok
+            @test stopper.exception isa InterruptException
             wait(holder)
             # Two interrupts in the wait for an attempt: the first stops the guard,
             # the second lands while the stop awaits the lock of a write in
@@ -1118,7 +1112,8 @@ end
             @test !istaskdone(caller)
             @test filesize(partial) == 0
             notify(release)
-            ended, size_then = fetch(caller)
+            @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+            ended, size_then = istaskdone(caller) ? fetch(caller) : (nothing, -1)
             @test ended isa InterruptException
             @test size_then == 4
             wait(holder)
@@ -1446,6 +1441,65 @@ end
                 )
             finally
                 close(head_server)
+            end
+            # A connection's own failure stops the others before the caller has
+            # read it. The caller is held inside `progress` after the first
+            # chunk; one connection is then refused (400), and the requests of
+            # the other two are answered 503 while the caller is still held.
+            # Neither announces a retry or asks again.
+            cfail_port = freeport(9027)
+            cfail_hits = Threads.Atomic{Int}(0)
+            cfail_refused = Threads.Atomic{Bool}(false)
+            cfail_answer = Base.Event()
+            cfail_entered = Base.Event()
+            cfail_hold = Base.Event()
+            cfail_log = Test.TestLogger()
+            cfail_server = HTTP.serve!("127.0.0.1", cfail_port; verbose = false) do req
+                Threads.atomic_add!(cfail_hits, 1)
+                r = HTTP.header(req, "Range")
+                r == "bytes=0-999" && return HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-999/4000", "Content-Length" => "1000"],
+                    zeros(UInt8, 1000),
+                )
+                if r == "bytes=1000-1999"
+                    timedwait(() -> cfail_hits[] >= 4, 30.0)
+                    wait(cfail_entered)
+                    cfail_refused[] = true
+                    return HTTP.Response(400)
+                end
+                wait(cfail_answer)
+                HTTP.Response(503)
+            end
+            try
+                caller = Base.CoreLogging.with_logger(cfail_log) do
+                    @async MarketTickStreamer._download_parallel!(
+                        "http://127.0.0.1:$cfail_port/x",
+                        joinpath(dir, "cfail.bin.partial"),
+                        Int64(0),
+                        Int64(4000),
+                        MarketTickStreamer.RestPolicy(30, 1, 1; download_connections = 3),
+                        Int64(1000);
+                        progress = _ -> (notify(cfail_entered); wait(cfail_hold)),
+                    )
+                end
+                @test timedwait(() -> cfail_refused[], 30.0) === :ok
+                sleep(0.5)                  # the refusal has reached its connection
+                @test cfail_hits[] == 4
+                @test !istaskdone(caller)
+                notify(cfail_answer)
+                sleep(2.5)                  # past the first backoff, 1.5 s at most
+                @test cfail_hits[] == 4
+                @test !any(r -> occursin("retrying", string(r.message)), cfail_log.logs)
+                notify(cfail_hold)
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                @test caller.exception isa VendorError &&
+                      occursin("with status 400", caller.exception.msg)
+            finally
+                notify(cfail_entered)
+                notify(cfail_answer)
+                notify(cfail_hold)
+                close(cfail_server)
             end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only

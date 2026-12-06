@@ -332,6 +332,53 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         end
     end
     @test value === :value && calls[] == 2 && length(logger.logs) == 1
+    # On the last allowed try the failure is thrown as raised, stopped or not.
+    flag = Threads.Atomic{Bool}(false)
+    @test_throws Base.IOError MarketTickStreamer._with_retry(
+        MarketTickStreamer.RestPolicy(1, 1, 0);
+        stopped = () -> flag[],
+    ) do
+        flag[] = true
+        throw(Base.IOError("broken", 0))
+    end
+    # So is a status whose Retry-After exceeds ten minutes, which is never
+    # waited out.
+    flag = Threads.Atomic{Bool}(false)
+    @test_throws HTTP.StatusError MarketTickStreamer._with_retry(
+        MarketTickStreamer.RestPolicy(1, 1, 3);
+        stopped = () -> flag[],
+    ) do
+        flag[] = true
+        throw(
+            HTTP.StatusError(
+                429,
+                "GET",
+                "/x",
+                HTTP.Response(429, ["Retry-After" => "601"]),
+            ),
+        )
+    end
+    # Under a predicate that stays false a host's Retry-After is waited out in
+    # full.
+    calls = Ref(0)
+    t0 = time()
+    value = Base.CoreLogging.with_logger(Base.CoreLogging.NullLogger()) do
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> false,
+        ) do
+            (calls[] += 1) == 1 && throw(
+                HTTP.StatusError(
+                    429,
+                    "GET",
+                    "/x",
+                    HTTP.Response(429, ["Retry-After" => "1.0"]),
+                ),
+            )
+            :value
+        end
+    end
+    @test value === :value && calls[] == 2 && time() - t0 >= 1.0
     # A backoff under way ends with the stop: 30 s of Retry-After are not
     # waited out.
     calls = Ref(0)
@@ -445,14 +492,9 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     sleep(0.2)
     @test !istaskdone(waiter) && !ran[]
     notify(release)
-    @test (
-        try
-            wait(waiter)
-            false
-        catch e
-            e isa TaskFailedException && e.task.exception isa InterruptException
-        end
-    )
+    # bounded: a call that never returned fails here instead of hanging the suite
+    @test timedwait(() -> istaskdone(waiter), 10.0) === :ok
+    @test waiter.exception isa InterruptException
     @test ran[]
     @test !islocked(l)
     wait(holder)
