@@ -29,7 +29,8 @@ Notable changes to MarketTickStreamer.jl. The format follows
   the chunks they held; between the start of a download attempt and the wait
   for it, the attempt went on running and writing after the call had ended.
   The signal is now held back until the lock is released and the record
-  complete, and an attempt is started inside the handler that stops it.
+  complete, and an attempt is started inside the handler that stops it. What
+  remains needs a second interrupt in the instant a handler begins.
 - A request left running after its try had timed out could act once more had
   its response arrived half a second late or later: on several connections by
   adding bytes to a chunk after the retry had read where to resume, on one by
