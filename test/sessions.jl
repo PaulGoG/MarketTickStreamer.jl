@@ -311,13 +311,21 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     @test err isa InterruptException && calls[] == 1 && isempty(logger.logs)
     # A failure that is not retried is thrown as raised, stopped or not.
     flag = Threads.Atomic{Bool}(false)
-    @test_throws ArgumentError MarketTickStreamer._with_retry(
-        MarketTickStreamer.RestPolicy(1, 1, 3);
-        stopped = () -> flag[],
-    ) do
-        flag[] = true
-        throw(ArgumentError("refused"))
+    # Caught by hand here and in the two cases after the next: `@test_throws`
+    # rethrows an `InterruptException` it did not expect, which would end the
+    # testset instead of failing the case.
+    err = try
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> flag[],
+        ) do
+            flag[] = true
+            throw(ArgumentError("refused"))
+        end
+    catch e
+        e
     end
+    @test err isa ArgumentError
     # While the predicate is false the schedule is the usual one: one retry,
     # one record.
     calls = Ref(0)
@@ -334,30 +342,40 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     @test value === :value && calls[] == 2 && length(logger.logs) == 1
     # On the last allowed try the failure is thrown as raised, stopped or not.
     flag = Threads.Atomic{Bool}(false)
-    @test_throws Base.IOError MarketTickStreamer._with_retry(
-        MarketTickStreamer.RestPolicy(1, 1, 0);
-        stopped = () -> flag[],
-    ) do
-        flag[] = true
-        throw(Base.IOError("broken", 0))
+    err = try
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 0);
+            stopped = () -> flag[],
+        ) do
+            flag[] = true
+            throw(Base.IOError("broken", 0))
+        end
+    catch e
+        e
     end
+    @test err isa Base.IOError
     # So is a status whose Retry-After exceeds ten minutes, which is never
     # waited out.
     flag = Threads.Atomic{Bool}(false)
-    @test_throws HTTP.StatusError MarketTickStreamer._with_retry(
-        MarketTickStreamer.RestPolicy(1, 1, 3);
-        stopped = () -> flag[],
-    ) do
-        flag[] = true
-        throw(
-            HTTP.StatusError(
-                429,
-                "GET",
-                "/x",
-                HTTP.Response(429, ["Retry-After" => "601"]),
-            ),
-        )
+    err = try
+        MarketTickStreamer._with_retry(
+            MarketTickStreamer.RestPolicy(1, 1, 3);
+            stopped = () -> flag[],
+        ) do
+            flag[] = true
+            throw(
+                HTTP.StatusError(
+                    429,
+                    "GET",
+                    "/x",
+                    HTTP.Response(429, ["Retry-After" => "601"]),
+                ),
+            )
+        end
+    catch e
+        e
     end
+    @test err isa HTTP.StatusError
     # Under a predicate that stays false a host's Retry-After is waited out in
     # full.
     calls = Ref(0)
