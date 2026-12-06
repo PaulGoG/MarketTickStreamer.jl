@@ -31,7 +31,8 @@ Notable changes to MarketTickStreamer.jl. The format follows
   for it, the attempt went on running and writing after the call had ended.
   The signal is now held back until the lock is released and the record
   complete, and an attempt is started inside the handler that stops it. What
-  remains needs a second interrupt in the instant a handler begins.
+  remains needs an interrupt in the instant a handler begins, right after a
+  failure or another interrupt.
 - A request left running after its try had timed out could act once more had
   its response arrived half a second late or later: on several connections by
   adding bytes to a chunk after the retry had read where to resume, on one by
