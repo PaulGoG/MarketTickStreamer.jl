@@ -32,7 +32,10 @@ Notable changes to MarketTickStreamer.jl. The format follows
   The signal is now held back until the lock is released and the record
   complete, and an attempt is started inside the handler that stops it. What
   remains needs an interrupt in the instant a handler begins, right after a
-  failure or another interrupt.
+  failure or another interrupt; in the case measured, a connection's own
+  failure without an interactive thread, the download then waited for a
+  further Ctrl-C. Julia's forced interrupt, which Ctrl-C pressed several times
+  within a second can bring about, is not held back.
 - A request left running after its try had timed out could act once more had
   its response arrived half a second late or later: on several connections by
   adding bytes to a chunk after the retry had read where to resume, on one by
