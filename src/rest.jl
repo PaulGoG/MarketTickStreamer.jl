@@ -365,7 +365,8 @@ function _write_through(io::IO, data)
         ResourceError(
             :disk,
             "only $n of $(sizeof(data)) bytes written to $(sprint(show, io)): " *
-            "the disk is full, or the file has reached a size limit or a quota",
+            "the disk is full, the file has reached a size limit or a quota, " *
+            "or the device fails",
         ),
     )
     return n
@@ -386,13 +387,29 @@ function _open_checked(path::AbstractString, mode::AbstractString, opener = open
 end
 
 # `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
-function _open_guarded(f, path::AbstractString, mode::AbstractString, guard)
-    io = _guarded(() -> _open_checked(path, mode), guard)
-    try
-        return f(io)
-    finally
-        close(io)
+# A close that reports a full disk throws `ResourceError`, as the open and a
+# write do: a network filesystem may report one only there. When `f` has
+# failed, its failure is the one passed on, whatever the close then meets, an
+# interrupt excepted. `opener` is passed on to `_open_checked`.
+function _open_guarded(f, path::AbstractString, mode::AbstractString, guard, opener = open)
+    io = _guarded(() -> _open_checked(path, mode, opener), guard)
+    value = try
+        f(io)
+    catch
+        try
+            close(io)
+        catch e
+            e isa InterruptException && rethrow()
+        end
+        rethrow()
     end
+    try
+        close(io)
+    catch e
+        _disk_full(e) || rethrow()
+        throw(ResourceError(:disk, "cannot close $path: $(Libc.strerror(e.errnum))"))
+    end
+    return value
 end
 
 # The stream of a response whose body will not be read, closed, so that HTTP.jl
