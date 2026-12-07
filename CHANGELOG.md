@@ -17,6 +17,14 @@ Notable changes to MarketTickStreamer.jl. The format follows
 - Without an interactive thread (`--threads=1`, `--threads=N,0`), Ctrl-C while
   the body of a download arrives ends the download at once. Under
   `--threads=1` it was held until the chunk in flight had arrived.
+- A 404 on the first request of a vendor download no longer deletes a partial
+  file left by an earlier call. The download reports the file as absent, as
+  before, and the partial file stays for the call that finds the host serving
+  the file again. In each fetcher that 404 follows an answer of the same host
+  that the file exists: the length an ITCH file is announced with, Binance's
+  checksum file, IEX's index. For that reason `fetch_itch50` now throws a
+  `VendorError` there, as the Binance and IEX fetchers do; it returned
+  `nothing`, as it does for a URL the server does not know.
 
 ### Fixed
 - An attempt or a connection of a stopped download that was waiting out a
@@ -59,7 +67,7 @@ Notable changes to MarketTickStreamer.jl. The format follows
 - A 404 in the middle of a transfer, after the host had served part of the
   file in the same call, deleted the partial file and reported the file as
   absent. It now throws a `VendorError` and keeps the partial file. A 404 on
-  the first request of a call still reports the file as absent.
+  the first request of a call still reports the file as absent to the fetcher.
 - A connection of a download on several connections that was answered 200, or
   206 from another offset, left the body unread, and HTTP.jl read it to its
   end or to the read timeout, outside the rate cap; the timeout was then
