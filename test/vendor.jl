@@ -1306,6 +1306,29 @@ Base.close(s::BrokenStream) = throw(s.failure)
                 joinpath(dir, "no-such-directory", "checked.bin"),
                 "a",
             )
+            # An open that finds no inode or no quota left: the suite cannot run a
+            # filesystem out of them, so the failure comes from an opener given in
+            # place of `open`.
+            for code in (Libc.ENOSPC, Libc.EFBIG, Libc.EDQUOT)
+                err = try
+                    MarketTickStreamer._open_checked(
+                        "/data/x.partial",
+                        "a",
+                        (path, mode) -> throw(SystemError("opening file $path", code)),
+                    )
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test occursin("/data/x.partial", err.msg) &&
+                      occursin(Libc.strerror(code), err.msg)
+            end
+            @test_throws SystemError MarketTickStreamer._open_checked(
+                "/data/x.partial",
+                "a",
+                (path, mode) -> throw(SystemError("opening file $path", Libc.EACCES)),
+            )
             # The close of an unread response drops what closing a broken stream
             # throws, an interrupt excepted; a handler's failure is passed on as
             # raised whatever its close meets.
@@ -2025,14 +2048,22 @@ Base.close(s::BrokenStream) = throw(s.failure)
                 null_path = joinpath(dir, "null.bin")
                 null_partial = null_path * ".partial"
                 null_swapped = Threads.Atomic{Bool}(false)
+                null_lock = ReentrantLock()
                 null_server = HTTP.serve!("127.0.0.1", null_port; verbose = false) do req
                     lo, hi = split(split(HTTP.header(req, "Range", ""), '=')[2], '-')
                     from = parse(Int, lo)
                     to = min(parse(Int, hi), 399_999)
-                    # once, when the parallel pass asks for its first chunk
-                    if from >= 100_000 && !Threads.atomic_xchg!(null_swapped, true)
-                        rm(null_partial)
-                        symlink("/dev/null", null_partial)
+                    # Once, when the parallel pass asks for its first chunk. Every
+                    # request of that pass takes the lock before it is answered, so
+                    # that no chunk is appended between the two steps of the swap.
+                    if from >= 100_000
+                        lock(null_lock) do
+                            if !null_swapped[]
+                                rm(null_partial)
+                                symlink("/dev/null", null_partial)
+                                null_swapped[] = true
+                            end
+                        end
                     end
                     HTTP.Response(
                         206,
