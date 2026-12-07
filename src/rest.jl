@@ -338,6 +338,7 @@ end
 # The errors of a write that mean the file cannot grow: the device is full,
 # the file would pass a size limit, a quota is spent.
 const DISK_FULL_ERRNO = (Libc.ENOSPC, Libc.EFBIG, Libc.EDQUOT)
+_disk_full(e) = e isa SystemError && e.errnum in DISK_FULL_ERRNO
 
 # `write` then `flush`: the bytes reach the file before the guard's lock is
 # released. An `IOStream` holds up to 32 KiB of small writes back, and its close
@@ -352,7 +353,7 @@ function _write_through(io::IO, data)
         flush(io)
         m
     catch e
-        (e isa SystemError && e.errnum in DISK_FULL_ERRNO) || rethrow()
+        _disk_full(e) || rethrow()
         throw(
             ResourceError(
                 :disk,
@@ -370,14 +371,40 @@ function _write_through(io::IO, data)
     return n
 end
 
+# `open(path, mode)`. A failure that means the file cannot be made or grow (no
+# free inode, a quota) throws `ResourceError`, as a write the disk cannot take
+# does (`_write_through`): raised in a request's handler, the `SystemError`
+# would be retried as a transport failure.
+function _open_checked(path::AbstractString, mode::AbstractString)
+    try
+        return open(path, mode)
+    catch e
+        _disk_full(e) || rethrow()
+        throw(ResourceError(:disk, "cannot open $path: $(Libc.strerror(e.errnum))"))
+    end
+end
+
 # `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
 function _open_guarded(f, path::AbstractString, mode::AbstractString, guard)
-    io = _guarded(() -> open(path, mode), guard)
+    io = _guarded(() -> _open_checked(path, mode), guard)
     try
         return f(io)
     finally
         close(io)
     end
+end
+
+# The stream of a response whose body will not be read, closed, so that HTTP.jl
+# does not read what remains of it. Whatever closing a broken stream throws is
+# dropped, an interrupt excepted: the response is judged by its head either
+# way.
+function _close_unread(http)
+    try
+        close(http)
+    catch e
+        e isa InterruptException && rethrow()
+    end
+    return nothing
 end
 
 # `f()` as the handler of a streamed request on `http`. When `f` fails, the
@@ -388,13 +415,9 @@ function _closing_on_failure(f, http)
     try
         return f()
     catch
-        try
-            close(http)
-        catch e
-            # The failure passed on is `f`'s, whatever closing a broken stream
-            # meets, an interrupt excepted.
-            e isa InterruptException && rethrow()
-        end
+        # The failure passed on is `f`'s, whatever closing a broken stream meets,
+        # an interrupt excepted.
+        _close_unread(http)
         rethrow()
     end
 end
@@ -531,7 +554,7 @@ function _download_resumable(
                                 if start != have
                                     bad_start = start           # raised outside the handler: not a transport error
                                     # Closed unread, as in `_fetch_range`.
-                                    close(http)
+                                    _close_unread(http)
                                 else
                                     try_total = _content_range_total(range)
                                     _open_guarded(tmp, "a", tguard) do f
@@ -703,7 +726,7 @@ function _download_parallel!(
                 end
                 pop!(fetched, k)
             end
-            open(f -> _write_through(f, chunk), tmp, "a")
+            _open_guarded(f -> _write_through(f, chunk), tmp, "a", nothing)
             @lock cond begin
                 written[] = k
                 notify(cond)
@@ -771,10 +794,10 @@ function _fetch_range(
                             if start == from
                                 _paced_copy!(buf, http, rate; guard = tguard)
                             else
-                                close(http)
+                                _close_unread(http)
                             end
                         elseif resp.status == 200
-                            close(http)
+                            _close_unread(http)
                         end
                     end
                 end
