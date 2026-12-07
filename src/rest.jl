@@ -374,10 +374,11 @@ end
 # `open(path, mode)`. A failure that means the file cannot be made or grow (no
 # free inode, a quota) throws `ResourceError`, as a write the disk cannot take
 # does (`_write_through`): raised in a request's handler, the `SystemError`
-# would be retried as a transport failure.
-function _open_checked(path::AbstractString, mode::AbstractString)
+# would be retried as a transport failure. `opener` stands in for `open` in a
+# test, which cannot run a filesystem out of inodes.
+function _open_checked(path::AbstractString, mode::AbstractString, opener = open)
     try
-        return open(path, mode)
+        return opener(path, mode)
     catch e
         _disk_full(e) || rethrow()
         throw(ResourceError(:disk, "cannot open $path: $(Libc.strerror(e.errnum))"))
