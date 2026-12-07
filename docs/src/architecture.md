@@ -161,8 +161,8 @@ the timeout fires. A stopped download begins no further try, and an attempt
 or a connection waiting out a retry's backoff ends within about a tenth of a
 second. Its request in flight writes nothing more to the partial file and
 closes its connection at its next read of the response, on one connection as
-on several: under a rate cap that read follows the pause the cap imposes for
-the block read last. A request whose host has gone silent ends at its read
+on several; a pause the rate cap imposes ends with the stop, within about a
+tenth of a second. A request whose host has gone silent ends at its read
 timeout. The stop
 waits for a write in progress, through further interrupts, so that nothing
 reaches the partial file once the call has ended; as for a capture, where that

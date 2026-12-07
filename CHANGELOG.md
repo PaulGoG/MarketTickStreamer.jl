@@ -9,11 +9,11 @@ Notable changes to MarketTickStreamer.jl. The format follows
 ### Changed
 - A stopped vendor download ends its request in flight: the request closes its
   connection at its next read of the response, on one connection as on
-  several; under `max_download_mb_s` that read follows the pause the cap
-  imposes for the block read last. Until now HTTP.jl first read what remained
-  of the chunk, outside the cap, and on several connections each one fetched
-  its chunk to the end into memory that was then dropped. A request whose host
-  has gone silent still ends at its read timeout.
+  several, and under `max_download_mb_s` within about a tenth of a second: the
+  pause the cap imposes ends with the stop. Until now HTTP.jl first read what
+  remained of the chunk, outside the cap, and on several connections each one
+  fetched its chunk to the end into memory that was then dropped. A request
+  whose host has gone silent still ends at its read timeout.
 - Without an interactive thread (`--threads=1`, `--threads=N,0`), Ctrl-C while
   the body of a download arrives ends the download at once. Under
   `--threads=1` it was held until the chunk in flight had arrived.
@@ -43,6 +43,26 @@ Notable changes to MarketTickStreamer.jl. The format follows
   response. Neither was observed. Each try now writes and concludes under a
   guard of its own, as a try on one connection has written to the partial
   file since 2.4.0.
+- A vendor download did not notice a write that the disk could not take. Base
+  reports one by a short count alone when the block exceeds 32 KiB, and the
+  count went unchecked. On several connections the transfer then asked for the
+  same bytes again without end; on one it fetched a chunk, stored nothing and
+  failed with "no progress", a `VendorError`; and where space returned while a
+  chunk arrived, the bytes that had not been stored were missing from a file
+  of the announced size, which the size check of an ITCH day does not detect
+  (the checksums of the Binance and IEX files do). A smaller block failed in
+  `flush`, and the failure was retried as one of the transport. Such a write
+  now ends the download at once with a `ResourceError` (`resource = :disk`),
+  and the partial file stays a prefix of the remote file.
+- A 404 in the middle of a transfer, after the host had served part of the
+  file in the same call, deleted the partial file and reported the file as
+  absent. It now throws a `VendorError` and keeps the partial file. A 404 on
+  the first request of a call still reports the file as absent.
+- A connection of a download on several connections that was answered 200, or
+  206 from another offset, left the body unread, and HTTP.jl read it to its
+  end or to the read timeout, outside the rate cap; the timeout was then
+  retried. The connection is now closed and the `VendorError` thrown at once,
+  as for a 206 from another offset on one connection.
 
 ## [2.4.1] - 2026-12-05
 
