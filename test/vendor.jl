@@ -657,6 +657,13 @@ end
 Base.flush(io::FullDiskIO) =
     io.flush_errno == 0 ? nothing : throw(SystemError("flush", io.flush_errno))
 
+# A stand-in for a response stream whose `close` throws, as closing a broken
+# connection may.
+struct BrokenStream
+    failure::Exception
+end
+Base.close(s::BrokenStream) = throw(s.failure)
+
 @testset "fetch: resumable Range downloads, announced sizes, CRC-32C" begin
     payload = rand(Xoshiro(3), UInt8, 3 * 1024 * 1024 + 123)
     crc = string(crc32c(payload); base = 16, pad = 8)
@@ -1290,6 +1297,32 @@ Base.flush(io::FullDiskIO) =
             into = IOBuffer()
             @test MarketTickStreamer._write_through(into, b"abc") == 3
             @test take!(into) == b"abc"
+            # A file that can be opened is; a failure that does not mean a full
+            # disk is thrown as raised.
+            opened = MarketTickStreamer._open_checked(joinpath(dir, "checked.bin"), "a")
+            @test opened isa IOStream
+            close(opened)
+            @test_throws SystemError MarketTickStreamer._open_checked(
+                joinpath(dir, "no-such-directory", "checked.bin"),
+                "a",
+            )
+            # The close of an unread response drops what closing a broken stream
+            # throws, an interrupt excepted; a handler's failure is passed on as
+            # raised whatever its close meets.
+            @test MarketTickStreamer._close_unread(
+                BrokenStream(Base.IOError("broken", 0)),
+            ) === nothing
+            @test_throws InterruptException MarketTickStreamer._close_unread(
+                BrokenStream(InterruptException()),
+            )
+            @test_throws ArgumentError MarketTickStreamer._closing_on_failure(
+                () -> throw(ArgumentError("refused")),
+                BrokenStream(Base.IOError("broken", 0)),
+            )
+            @test MarketTickStreamer._closing_on_failure(
+                () -> 7,
+                BrokenStream(Base.IOError("broken", 0)),
+            ) == 7
             if ispath("/dev/full")
                 # The kernel's own full device: a block below the 32 KiB buffer of
                 # an `IOStream` fails in `flush`, a larger one is reported by a
@@ -1626,8 +1659,10 @@ Base.flush(io::FullDiskIO) =
                 close(pcut_server)
             end
             # Under a rate cap a stopped request closes its connection within the
-            # poll of the pause, not after the pause the cap imposes for a block of
-            # 200 kB, ten seconds at 20 kB/s.
+            # poll of the pause, not after the pause the cap imposes. The stop
+            # comes once the 200 kB the host sent at once are in the file: the
+            # pause then under way is that of the last block read, 3.3 s for one
+            # of 64 KiB at 20 kB/s and ten for all of it.
             cap_port = freeport(9029)
             cap_whole = Threads.Atomic{Int}(0)
             cap_closed = Threads.Atomic{Int}(0)
@@ -1664,7 +1699,7 @@ Base.flush(io::FullDiskIO) =
                     MarketTickStreamer.RestPolicy(30, 1, 0; max_download_rate = 20_000),
                 )
                 @test timedwait(
-                    () -> isfile(cap_partial) && filesize(cap_partial) >= 100_000,
+                    () -> isfile(cap_partial) && filesize(cap_partial) >= 200_000,
                     30.0;
                     pollint = 0.02,
                 ) === :ok
@@ -1675,7 +1710,7 @@ Base.flush(io::FullDiskIO) =
                 @test caller.exception isa InterruptException
                 @test timedwait(() -> cap_whole[] + cap_closed[] == 1, 8.0) === :ok
                 @test cap_closed[] == 1 && cap_whole[] == 0
-                @test cap_closed_at[] - cap_stop_at < 3.0
+                @test cap_closed_at[] - cap_stop_at < 1.5
             finally
                 close(cap_server)
             end
@@ -1933,6 +1968,104 @@ Base.flush(io::FullDiskIO) =
                 @test !isfile(gone_path)
             finally
                 close(gone_server)
+            end
+            # The first try is answered 206 and its connection is cut after 1000
+            # bytes; the retry is answered 404. What the head of the first try said
+            # stands although its body failed: the download throws and keeps the
+            # 1000 bytes.
+            regone_port = freeport(9039)
+            regone_hits = Threads.Atomic{Int}(0)
+            regone_server = HTTP.serve!(
+                "127.0.0.1",
+                regone_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                k = Threads.atomic_add!(regone_hits, 1) + 1
+                if k == 1
+                    HTTP.setstatus(http, 206)
+                    HTTP.setheader(http, "Content-Range" => "bytes 0-99999/400000")
+                    HTTP.setheader(http, "Content-Length" => "100000")
+                    HTTP.startwrite(http)
+                    write(http, payload[1:1000])
+                    close(http.stream)
+                else
+                    HTTP.setstatus(http, 404)
+                    HTTP.startwrite(http)
+                    write(http, "Not Found")
+                end
+            end
+            try
+                regone_path = joinpath(dir, "regone.bin")
+                err = try
+                    MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$regone_port/x",
+                        regone_path,
+                        MarketTickStreamer.RestPolicy(30, 1, 2);
+                        chunk_bytes = 100_000,
+                    )
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa VendorError && occursin("404", err.msg)
+                @test regone_hits[] == 2
+                @test read(regone_path * ".partial") == payload[1:1000]
+                @test !isfile(regone_path)
+            finally
+                close(regone_server)
+            end
+            if ispath("/dev/null")
+                # After the first chunk the host replaces the partial file by a link
+                # to the null device, which takes every write and keeps none: the
+                # chunks of the parallel pass are appended without error and the file
+                # has not grown. The download refuses to go on, where it would ask
+                # for the same bytes without end.
+                null_port = freeport(9043)
+                null_path = joinpath(dir, "null.bin")
+                null_partial = null_path * ".partial"
+                null_swapped = Threads.Atomic{Bool}(false)
+                null_server = HTTP.serve!("127.0.0.1", null_port; verbose = false) do req
+                    lo, hi = split(split(HTTP.header(req, "Range", ""), '=')[2], '-')
+                    from = parse(Int, lo)
+                    to = min(parse(Int, hi), 399_999)
+                    # once, when the parallel pass asks for its first chunk
+                    if from >= 100_000 && !Threads.atomic_xchg!(null_swapped, true)
+                        rm(null_partial)
+                        symlink("/dev/null", null_partial)
+                    end
+                    HTTP.Response(
+                        206,
+                        ["Content-Range" => "bytes $from-$to/400000"],
+                        payload[(from+1):(to+1)],
+                    )
+                end
+                try
+                    nulling = @async try
+                        MarketTickStreamer._download_resumable(
+                            "http://127.0.0.1:$null_port/x",
+                            null_path,
+                            MarketTickStreamer.RestPolicy(
+                                30,
+                                1,
+                                0;
+                                download_connections = 2,
+                            );
+                            chunk_bytes = 100_000,
+                        )
+                        :returned
+                    catch e
+                        e
+                    end
+                    @test timedwait(() -> istaskdone(nulling), 10.0) === :ok
+                    r = istaskdone(nulling) ? fetch(nulling) : nothing
+                    @test r isa VendorError && occursin("no progress", r.msg)
+                    @test null_swapped[]
+                    @test !isfile(null_path)
+                finally
+                    close(null_server)
+                    rm(null_partial; force = true)
+                end
             end
             # What a response's head said of the file stands when its body's
             # connection fails after the last byte: the retry is answered 416, and
