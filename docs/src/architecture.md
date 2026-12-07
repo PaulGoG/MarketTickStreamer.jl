@@ -150,14 +150,16 @@ a backfill, the size and checksum lookups of the vendor fetchers and their
 downloads. HTTP.jl runs a request in tasks of the pool of the task that sends
 it, and on the first thread the one reading the response takes an interrupt
 meant for the caller. While the response has yet to begin, it passes the
-interrupt on at once. Taken while the body of a request read whole arrives (the
+interrupt on at once; not always under `--threads=N,0`, as told below. Taken
+while the body of a request read whole arrives (the
 clock call, a backfill page), the interrupt is lost: the request runs on to its
 read timeout and is retried, and a retry that succeeds lets the call return as
 if Ctrl-C had not been pressed. Taken while the body of a download arrives, it
 ends the download at once. With the requests in the default pool,
 Ctrl-C reaches a capture's start, a backfill or a fetch at once, and the
-request it leaves behind ends on its own: HTTP.jl closes the connection when
-the timeout fires. A stopped download begins no further try, and an attempt
+request it leaves behind ends on its own: that of a download as told next, any
+other when HTTP.jl's timeout fires and closes the connection. A stopped
+download begins no further try, and an attempt
 or a connection waiting out a retry's backoff ends within about a tenth of a
 second. Its request in flight writes nothing more to the partial file and
 closes its connection at its next read of the response, on one connection as
@@ -186,9 +188,9 @@ and where the interrupt lands decides what it does:
   a backfill page), it is lost: the request runs on to its read timeout and is
   retried, and when the retry succeeds the call goes on as if Ctrl-C had not
   been pressed. Taken while the body of a download arrives, it ends the
-  download at once. With `--threads=N,0` it can be lost before the response
-  has begun as well: the task reading the response takes it, and the request
-  runs on to its read timeout;
+  download at once. With `--threads=N,0` a request read whole lost it before
+  the response had begun as well, in the runs measured: the request ran on to
+  its read timeout;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
   lock.

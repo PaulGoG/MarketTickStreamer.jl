@@ -248,8 +248,11 @@ announces, there being no checksum; an IEX HIST day against the CRC-32C the
 file host announces and the size in IEX's index. A download in progress is
 `<file>.partial` and is resumed from there; a file that fails verification
 is deleted. A download whose write the disk cannot take stops with a
-`ResourceError` and leaves `<file>.partial` a prefix of the remote file. The
-checksum proves the file is the one the venue published; whether that file
+`ResourceError`; on a local filesystem `<file>.partial` is then a prefix of
+the remote file. A network filesystem may report a full disk only when the
+file is closed: the error is the same, but what the partial file then holds
+was not measured, and an ITCH file resumed from it has only its size checked.
+The checksum proves the file is the one the venue published; whether that file
 holds the whole day shows in its trade ids, which are consecutive per symbol
 within a day and across days. A bulk backfill counts the rows that break the
 sequence as the sidecar's `session.id_breaks`, the first row of a day

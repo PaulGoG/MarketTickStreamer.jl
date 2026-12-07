@@ -20,11 +20,11 @@ Notable changes to MarketTickStreamer.jl. The format follows
 - A 404 on the first request of a vendor download no longer deletes a partial
   file left by an earlier call. The download reports the file as absent, as
   before, and the partial file stays for the call that finds the host serving
-  the file again. In each fetcher that 404 follows an answer of the same host
-  that the file exists: the length an ITCH file is announced with, Binance's
-  checksum file, IEX's index. For that reason `fetch_itch50` now throws a
-  `VendorError` there, as the Binance and IEX fetchers do; it returned
-  `nothing`, as it does for a URL the server does not know.
+  the file again. For a day file that 404 follows an answer of the vendor that
+  the file exists: the length an ITCH file is announced with, the checksum
+  file of a Binance dump, IEX's index. For that reason `fetch_itch50` now
+  throws a `VendorError` there, as the Binance and IEX fetchers do; it
+  returned `nothing`, as it does for a URL the server does not know.
 
 ### Fixed
 - An attempt or a connection of a stopped download that was waiting out a
@@ -38,12 +38,16 @@ Notable changes to MarketTickStreamer.jl. The format follows
   the chunks they held; between the start of a download attempt and the wait
   for it, the attempt went on running and writing after the call had ended.
   The signal is now held back until the lock is released and the record
-  complete, and an attempt is started inside the handler that stops it. What
-  remains needs an interrupt in the instant a handler begins, right after a
-  failure or another interrupt; in the case measured, a connection's own
-  failure without an interactive thread, the download then waited for a
-  further Ctrl-C. Julia's forced interrupt, which Ctrl-C pressed several times
-  within a second can bring about, is not held back.
+  complete, and an attempt is started inside the `try` whose handler stops it.
+  Windows of that size remain. One is an interrupt in the instant a handler
+  begins, right after a failure or another interrupt: in the case measured, a
+  connection's own failure without an interactive thread, the download then
+  waited for a further Ctrl-C. Another, also without an interactive thread, is
+  an interrupt taken by the task that writes a block in the instant it
+  releases the lock of the writes: the lock stays held and the stop waits for
+  it until SIGTERM. It was produced on a lock alone, not in a download.
+  Julia's forced interrupt, which Ctrl-C pressed several times within a second
+  can bring about, is not held back.
 - A request left running after its try had timed out could act once more had
   its response arrived half a second late or later: on several connections by
   adding bytes to a chunk after the retry had read where to resume, on one by
@@ -58,21 +62,27 @@ Notable changes to MarketTickStreamer.jl. The format follows
   failed with "no progress", a `VendorError`; and where space returned while a
   chunk arrived, the bytes that had not been stored were missing from a file
   of the announced size, which the size check of an ITCH day does not detect
-  (the checksums of the Binance and IEX files do). A smaller block failed in
-  `flush`, and the failure was retried as one of the transport. Such a write
-  now ends the download at once with a `ResourceError` (`resource = :disk`),
-  and the partial file stays a prefix of the remote file. A partial file that
-  cannot be created for want of an inode or of quota ends it the same way;
-  that failure too was retried as one of the transport.
-- A 404 in the middle of a transfer, after the host had served part of the
-  file in the same call, deleted the partial file and reported the file as
-  absent. It now throws a `VendorError` and keeps the partial file. A 404 on
-  the first request of a call still reports the file as absent to the fetcher.
-- A connection of a download on several connections that was answered 200, or
-  206 from another offset, left the body unread, and HTTP.jl read it to its
-  end or to the read timeout, outside the rate cap; the timeout was then
-  retried. The connection is now closed and the `VendorError` thrown at once,
-  as for a 206 from another offset on one connection.
+  (Binance's checksum does, and IEX's when the file host announces one). A
+  smaller block failed in `flush`, and the failure was retried as one of the
+  transport. Such a write now ends the download at once with a `ResourceError`
+  (`resource = :disk`), and so does a partial file that cannot be created
+  for want of an inode or of quota, a failure that was retried as well. On a
+  local filesystem the partial file is then a prefix of the remote file. A
+  network filesystem may report a full disk only when the file is closed: the
+  error is the same there, but what the partial file then holds was not
+  measured.
+- A 404 in the middle of a transfer on one connection, after the host had
+  served part of the file in the same call, deleted the partial file and
+  reported the file as absent: `fetch_itch50` then returned `nothing`, and a
+  Binance day whose checksum file was cut off and then answered 404 passed for
+  a day not published. The download now throws a `VendorError` and keeps the
+  partial file, as it did on several connections. A 404 on the first request
+  of a call still reports the file as absent to the fetcher.
+- A response that will not be accepted was left unread: a 200 answered to a
+  connection of a download on several connections, and a 206 from another
+  offset on one connection or on several. HTTP.jl then read its body to the
+  end or to the read timeout, outside the rate cap, and a timeout was retried.
+  The connection is now closed and the `VendorError` thrown at once.
 
 ## [2.4.1] - 2026-12-05
 
