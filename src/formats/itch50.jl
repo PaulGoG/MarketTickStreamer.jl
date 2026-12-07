@@ -425,11 +425,13 @@ end
 
 Download one full-day ITCH 5.0 file from `emi.nasdaq.com/ITCH/` into
 `dir/itch50/`, resuming an interrupted transfer, and return its path; a URL
-the server does not know (404) returns `nothing`. The server publishes no
-checksum, so the file's size is checked against the `Content-Length` it
-announces; a size that does not match throws an [`IntegrityError`](@ref)
-and the file is removed. A file already present with the announced size is
-reused.
+the server does not know (404) returns `nothing`. A file the server
+announces to the `HEAD` request and then answers 404 for throws a
+[`VendorError`](@ref); a partial file of an earlier transfer is kept. The
+server publishes no checksum, so the file's size is checked against the
+`Content-Length` it announces; a size that does not match throws an
+[`IntegrityError`](@ref) and the file is removed. A file already present
+with the announced size is reused.
 
 ```julia
 fetch_itch50("https://emi.nasdaq.com/ITCH/Nasdaq%20ITCH/12302019.NASDAQ_ITCH50.gz", cfg.bulk_dir)
@@ -447,7 +449,9 @@ function fetch_itch50(
     expected === nothing && return nothing
     isfile(path) && filesize(path) == expected && return path
     r = _download_resumable(url, path, policy)
-    r.found || return nothing
+    # The HEAD request has just announced the file: a 404 now is the server
+    # failing, not a URL it does not know.
+    r.found || throw(VendorError(String(url), "file announced but missing: $url"))
     got = filesize(path)
     if got != expected
         rm(path; force = true)

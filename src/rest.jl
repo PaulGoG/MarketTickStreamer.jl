@@ -448,10 +448,10 @@ end
 # the policy's timeouts, and a dropped connection costs one chunk, retried on
 # the policy's schedule. A server that ignores the range (200) streams the
 # whole body in one request; a 404 on a file of which this call has received
-# nothing returns `found = false`, with nothing written and a `<path>.partial`
-# of an earlier call removed; a 404 after a 200 or 206 of the same call throws
-# `VendorError` and keeps the partial file; 416 past the end means the partial
-# file is already complete. A write the disk cannot take throws
+# nothing returns `found = false` with nothing written, and a `<path>.partial`
+# of an earlier call is left in place; a 404 after a 200 or 206 of the same
+# call throws `VendorError` and keeps the partial file; 416 past the end means
+# the partial file is already complete. A write the disk cannot take throws
 # `ResourceError`. The body is read at no more than the policy's
 # `max_download_rate`. With `download_connections > 1`, once a 206 has named
 # the total length the rest is fetched on that many connections
@@ -626,10 +626,9 @@ function _download_resumable(
             throw(VendorError(String(url), "no progress downloading $url at byte $before"))
         progress(filesize(tmp))
     end
-    if !found
-        rm(tmp; force = true)
-        return (; found = false, headers = resp_headers)
-    end
+    # Reported absent. A `<path>.partial` of an earlier call stays: where the host
+    # serves the file again, a later call resumes from it.
+    found || return (; found = false, headers = resp_headers)
     mv(tmp, path; force = true)
     return (; found = true, headers = resp_headers)
 end
