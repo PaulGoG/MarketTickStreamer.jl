@@ -640,6 +640,23 @@ end
     end
 end
 
+# An `IO` that stores at most `room` bytes and reports the rest by a short
+# count alone, as an `IOStream` does on a full disk for a block above its
+# buffer. A `flush_errno` other than 0 makes `flush` throw the `SystemError` of
+# that code, as an `IOStream` does for a smaller block.
+struct FullDiskIO <: IO
+    stored::Vector{UInt8}
+    room::Int
+    flush_errno::Int
+end
+function Base.unsafe_write(io::FullDiskIO, p::Ptr{UInt8}, n::UInt)
+    k = min(Int(n), io.room - length(io.stored))
+    append!(io.stored, unsafe_wrap(Array, p, k))
+    return k
+end
+Base.flush(io::FullDiskIO) =
+    io.flush_errno == 0 ? nothing : throw(SystemError("flush", io.flush_errno))
+
 @testset "fetch: resumable Range downloads, announced sizes, CRC-32C" begin
     payload = rand(Xoshiro(3), UInt8, 3 * 1024 * 1024 + 123)
     crc = string(crc32c(payload); base = 16, pad = 8)
@@ -1064,6 +1081,49 @@ end
             MarketTickStreamer._stop!(c)
             @test !MarketTickStreamer._stopped(g) && MarketTickStreamer._stopped(c)
             @test MarketTickStreamer._guarded(() -> 2, MarketTickStreamer._child(g)) == 2
+            # A child made with `own_lock = true` is stopped with its parent through
+            # the flag and has a lock of its own, so that its stop does not wait
+            # behind a sibling's write; a child sharing the lock does wait.
+            g = MarketTickStreamer._WriteGuard()
+            a = MarketTickStreamer._child(g; own_lock = true)
+            b = MarketTickStreamer._child(g; own_lock = true)
+            @test a.lock !== g.lock
+            @test a.lock !== b.lock
+            @test a.parent === g
+            @test MarketTickStreamer._child(g).lock === g.lock
+            held = Base.Event()
+            release = Base.Event()
+            holder = Threads.@spawn lock(b.lock) do
+                notify(held)
+                wait(release)
+            end
+            wait(held)
+            stopper = Threads.@spawn MarketTickStreamer._stop!(a)
+            @test timedwait(() -> istaskdone(stopper), 5.0) === :ok
+            @test MarketTickStreamer._stopped(a) &&
+                  !MarketTickStreamer._stopped(b) &&
+                  !MarketTickStreamer._stopped(g)
+            notify(release)
+            @test timedwait(() -> istaskdone(holder), 10.0) === :ok
+            g.stopped[] = true
+            @test MarketTickStreamer._stopped(b)
+            @test_throws InterruptException MarketTickStreamer._guarded(() -> 1, b)
+            g = MarketTickStreamer._WriteGuard()
+            c = MarketTickStreamer._child(g)
+            d = MarketTickStreamer._child(g)
+            held = Base.Event()
+            release = Base.Event()
+            holder = Threads.@spawn lock(d.lock) do
+                notify(held)
+                wait(release)
+            end
+            wait(held)
+            stopper = Threads.@spawn MarketTickStreamer._stop!(c)
+            sleep(0.3)
+            @test !istaskdone(stopper)
+            notify(release)
+            @test timedwait(() -> istaskdone(stopper), 10.0) === :ok
+            @test timedwait(() -> istaskdone(holder), 10.0) === :ok
             g = MarketTickStreamer._WriteGuard()
             held = Base.Event()
             release = Base.Event()
@@ -1161,6 +1221,126 @@ end
                 Inf;
                 guard = g,
             )
+            # A write that falls short, or whose flush reports a full disk, throws
+            # `ResourceError` with `resource === :disk`; the bytes stored are a
+            # prefix of the block; another failure of `flush` is thrown as raised.
+            io = FullDiskIO(UInt8[], 10, 0)
+            @test MarketTickStreamer._write_through(io, collect(0x01:0x0a)) == 10
+            @test io.stored == collect(0x01:0x0a)
+            io = FullDiskIO(UInt8[], 10, 0)
+            err = try
+                MarketTickStreamer._write_through(io, collect(0x01:0x19))
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && err.resource === :disk
+            @test occursin("only 10 of 25 bytes", err.msg)
+            @test io.stored == collect(0x01:0x0a)
+            io = FullDiskIO(UInt8[], 0, 0)
+            err = try
+                MarketTickStreamer._write_through(io, collect(0x01:0x19))
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && err.resource === :disk
+            @test occursin("only 0 of 25 bytes", err.msg)
+            for code in (Libc.ENOSPC, Libc.EFBIG, Libc.EDQUOT)
+                io = FullDiskIO(UInt8[], 100, code)
+                err = try
+                    MarketTickStreamer._write_through(io, collect(0x01:0x19))
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test occursin(Libc.strerror(code), err.msg)
+            end
+            @test_throws SystemError MarketTickStreamer._write_through(
+                FullDiskIO(UInt8[], 100, Libc.EIO),
+                collect(0x01:0x19),
+            )
+            into = IOBuffer()
+            @test MarketTickStreamer._write_through(into, b"abc") == 3
+            @test take!(into) == b"abc"
+            if ispath("/dev/full")
+                # The kernel's own full device: a block below the 32 KiB buffer of
+                # an `IOStream` fails in `flush`, a larger one is reported by a
+                # count of zero.
+                for nbytes in (10_000, 100_000)
+                    err = open("/dev/full", "w") do io
+                        try
+                            MarketTickStreamer._write_through(io, zeros(UInt8, nbytes))
+                            nothing
+                        catch e
+                            e
+                        end
+                    end
+                    @test err isa ResourceError && err.resource === :disk
+                end
+            end
+            # The pause of the rate cap lasts its time without a guard and under one
+            # that is not stopped, and ends with the guard's stop or its parent's.
+            t0 = time()
+            @test MarketTickStreamer._pause(0.35, nothing) === nothing
+            @test 0.3 <= time() - t0 < 5.0
+            g = MarketTickStreamer._WriteGuard()
+            t0 = time()
+            @test MarketTickStreamer._pause(0.35, g) === nothing
+            @test 0.3 <= time() - t0 < 5.0
+            g = MarketTickStreamer._WriteGuard()
+            pausing = Threads.@spawn try
+                MarketTickStreamer._pause(60.0, g)
+                :returned
+            catch e
+                e
+            end
+            sleep(0.3)
+            @test !istaskdone(pausing)
+            g.stopped[] = true
+            @test timedwait(() -> istaskdone(pausing), 5.0) === :ok
+            @test (istaskdone(pausing) ? fetch(pausing) : nothing) isa InterruptException
+            g = MarketTickStreamer._WriteGuard()
+            c = MarketTickStreamer._child(g)
+            pausing = Threads.@spawn try
+                MarketTickStreamer._pause(60.0, c)
+                :returned
+            catch e
+                e
+            end
+            sleep(0.3)
+            @test !istaskdone(pausing)
+            g.stopped[] = true
+            @test timedwait(() -> istaskdone(pausing), 5.0) === :ok
+            @test (istaskdone(pausing) ? fetch(pausing) : nothing) isa InterruptException
+            g = MarketTickStreamer._WriteGuard()
+            g.stopped[] = true
+            t0 = time()
+            @test_throws InterruptException MarketTickStreamer._pause(60.0, g)
+            @test time() - t0 < 5.0
+            # A block of 100 kB at 10 kB/s is written at once and followed by a
+            # pause of ten seconds; the stop ends the pause.
+            g = MarketTickStreamer._WriteGuard()
+            into = IOBuffer()
+            copying = Threads.@spawn try
+                MarketTickStreamer._paced_copy!(
+                    into,
+                    IOBuffer(zeros(UInt8, 100_000)),
+                    1.0e4;
+                    guard = g,
+                )
+                :returned
+            catch e
+                e
+            end
+            @test timedwait(() -> position(into) == 100_000, 10.0; pollint = 0.02) === :ok
+            sleep(0.3)
+            @test !istaskdone(copying)
+            g.stopped[] = true
+            @test timedwait(() -> istaskdone(copying), 5.0) === :ok
+            @test (istaskdone(copying) ? fetch(copying) : nothing) isa InterruptException
+            @test position(into) == 100_000
             # A stopped attempt sends no further request: a host that keeps
             # failing sees the try in flight and nothing after it. The host
             # holds its answer until the stop has taken effect, so that the
@@ -1418,6 +1598,315 @@ end
                 @test filesize(pcut_partial) == 100_000
             finally
                 close(pcut_server)
+            end
+            # Under a rate cap a stopped request closes its connection within the
+            # poll of the pause, not after the pause the cap imposes for a block of
+            # 200 kB, ten seconds at 20 kB/s.
+            cap_port = freeport(9029)
+            cap_whole = Threads.Atomic{Int}(0)
+            cap_closed = Threads.Atomic{Int}(0)
+            cap_closed_at = Ref(0.0)
+            cap_server = HTTP.serve!(
+                "127.0.0.1",
+                cap_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(http, "Content-Range" => "bytes 0-1999999/2000000")
+                HTTP.setheader(http, "Content-Length" => "2000000")
+                HTTP.startwrite(http)
+                try
+                    write(http, zeros(UInt8, 200_000))
+                    for _ in 1:900
+                        write(http, zeros(UInt8, 2000))
+                        sleep(0.05)
+                    end
+                    Threads.atomic_add!(cap_whole, 1)
+                catch e
+                    # a write to a connection its peer has closed
+                    e isa Base.IOError || rethrow()
+                    cap_closed_at[] = time()
+                    Threads.atomic_add!(cap_closed, 1)
+                end
+            end
+            try
+                cap_partial = joinpath(dir, "cap.bin.partial")
+                caller = @async MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$cap_port/x",
+                    joinpath(dir, "cap.bin"),
+                    MarketTickStreamer.RestPolicy(30, 1, 0; max_download_rate = 20_000),
+                )
+                @test timedwait(
+                    () -> isfile(cap_partial) && filesize(cap_partial) >= 100_000,
+                    30.0;
+                    pollint = 0.02,
+                ) === :ok
+                sleep(0.3)
+                cap_stop_at = time()
+                istaskdone(caller) || schedule(caller, InterruptException(); error = true)
+                @test timedwait(() -> istaskdone(caller), 10.0) === :ok
+                @test caller.exception isa InterruptException
+                @test timedwait(() -> cap_whole[] + cap_closed[] == 1, 8.0) === :ok
+                @test cap_closed[] == 1 && cap_whole[] == 0
+                @test cap_closed_at[] - cap_stop_at < 3.0
+            finally
+                close(cap_server)
+            end
+            if ispath("/dev/full")
+                # The partial file is a link to the kernel's full device, which
+                # stores nothing; the download ends with a `ResourceError` after one
+                # request, whether the bytes arrive in one block or in small ones,
+                # and is not retried.
+                full_port = freeport(9031)
+                full_hits = Threads.Atomic{Int}(0)
+                full_small = Threads.Atomic{Bool}(false)
+                full_server = HTTP.serve!(
+                    "127.0.0.1",
+                    full_port;
+                    stream = true,
+                    verbose = false,
+                ) do http::HTTP.Stream
+                    spec = split(HTTP.header(http.message, "Range", ""), '=')[2]
+                    lo, hi = split(spec, '-')
+                    from = parse(Int, lo)
+                    to = min(parse(Int, hi), 299_999)
+                    Threads.atomic_add!(full_hits, 1)
+                    HTTP.setstatus(http, 206)
+                    HTTP.setheader(http, "Content-Range" => "bytes $from-$to/300000")
+                    HTTP.setheader(http, "Content-Length" => string(to - from + 1))
+                    HTTP.startwrite(http)
+                    try
+                        if full_small[]
+                            for _ in 1:cld(to-from+1, 2000)
+                                write(http, zeros(UInt8, min(2000, to - from + 1)))
+                                sleep(0.05)
+                            end
+                        else
+                            write(http, zeros(UInt8, to - from + 1))
+                        end
+                    catch e
+                        # a write to a connection its peer has closed
+                        e isa Base.IOError || rethrow()
+                    end
+                end
+                try
+                    for small in (false, true)
+                        full_small[] = small
+                        full_hits[] = 0
+                        full_path = joinpath(dir, "full-$small.bin")
+                        symlink("/dev/full", full_path * ".partial")
+                        err = try
+                            MarketTickStreamer._download_resumable(
+                                "http://127.0.0.1:$full_port/x",
+                                full_path,
+                                MarketTickStreamer.RestPolicy(30, 1, 2);
+                                chunk_bytes = 100_000,
+                            )
+                            nothing
+                        catch e
+                            e
+                        end
+                        @test err isa ResourceError && err.resource === :disk
+                        @test full_hits[] == 1
+                        @test !isfile(full_path)
+                        rm(full_path * ".partial")
+                    end
+                    # The append of a parallel transfer notices the chunk it could
+                    # not store.
+                    full_small[] = false
+                    ptmp = joinpath(dir, "pfull.bin.partial")
+                    symlink("/dev/full", ptmp)
+                    pfull = @async try
+                        MarketTickStreamer._download_parallel!(
+                            "http://127.0.0.1:$full_port/x",
+                            ptmp,
+                            Int64(0),
+                            Int64(300_000),
+                            MarketTickStreamer.RestPolicy(
+                                30,
+                                1,
+                                0;
+                                download_connections = 2,
+                            ),
+                            Int64(100_000),
+                        )
+                        :returned
+                    catch e
+                        e
+                    end
+                    @test timedwait(() -> istaskdone(pfull), 20.0) === :ok
+                    r = istaskdone(pfull) ? fetch(pfull) : nothing
+                    @test r isa ResourceError && r.resource === :disk
+                    rm(ptmp)
+                finally
+                    close(full_server)
+                end
+            end
+            # A connection asked for a range and answered 200 closes the response
+            # instead of reading it; the error is the vendor's and is thrown at
+            # once, without a retry.
+            whole_port = freeport(9033)
+            whole_hits = Threads.Atomic{Int}(0)
+            whole_sent = Threads.Atomic{Int}(0)
+            whole_whole = Threads.Atomic{Int}(0)
+            whole_closed = Threads.Atomic{Int}(0)
+            whole_server = HTTP.serve!(
+                "127.0.0.1",
+                whole_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                Threads.atomic_add!(whole_hits, 1)
+                HTTP.setstatus(http, 200)
+                HTTP.setheader(http, "Content-Length" => "4000000")
+                HTTP.startwrite(http)
+                try
+                    for _ in 1:1000
+                        write(http, zeros(UInt8, 4000))
+                        Threads.atomic_add!(whole_sent, 4000)
+                        sleep(0.02)
+                    end
+                    Threads.atomic_add!(whole_whole, 1)
+                catch e
+                    # a write to a connection its peer has closed
+                    e isa Base.IOError || rethrow()
+                    Threads.atomic_add!(whole_closed, 1)
+                end
+            end
+            try
+                fetching = @async try
+                    MarketTickStreamer._fetch_range(
+                        "http://127.0.0.1:$whole_port/x",
+                        Int64(0),
+                        Int64(99_999),
+                        MarketTickStreamer.RestPolicy(30, 1, 2),
+                        Inf,
+                    )
+                    :returned
+                catch e
+                    e
+                end
+                @test timedwait(() -> istaskdone(fetching), 10.0) === :ok
+                r = istaskdone(fetching) ? fetch(fetching) : nothing
+                @test r isa VendorError && occursin("with status 200", r.msg)
+                @test whole_hits[] == 1
+                @test timedwait(() -> whole_whole[] + whole_closed[] == 1, 10.0) === :ok
+                @test whole_closed[] == 1 && whole_whole[] == 0
+                @test whole_sent[] <= 400_000
+            finally
+                close(whole_server)
+            end
+            # The same for a 206 that starts elsewhere, on several connections and
+            # on one.
+            off_port = freeport(9035)
+            off_hits = Threads.Atomic{Int}(0)
+            off_sent = Threads.Atomic{Int}(0)
+            off_whole = Threads.Atomic{Int}(0)
+            off_closed = Threads.Atomic{Int}(0)
+            off_server = HTTP.serve!(
+                "127.0.0.1",
+                off_port;
+                stream = true,
+                verbose = false,
+            ) do http::HTTP.Stream
+                Threads.atomic_add!(off_hits, 1)
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(http, "Content-Range" => "bytes 5-4000004/4000005")
+                HTTP.setheader(http, "Content-Length" => "4000000")
+                HTTP.startwrite(http)
+                try
+                    for _ in 1:1000
+                        write(http, zeros(UInt8, 4000))
+                        Threads.atomic_add!(off_sent, 4000)
+                        sleep(0.02)
+                    end
+                    Threads.atomic_add!(off_whole, 1)
+                catch e
+                    # a write to a connection its peer has closed
+                    e isa Base.IOError || rethrow()
+                    Threads.atomic_add!(off_closed, 1)
+                end
+            end
+            try
+                fetching = @async try
+                    MarketTickStreamer._fetch_range(
+                        "http://127.0.0.1:$off_port/x",
+                        Int64(0),
+                        Int64(99_999),
+                        MarketTickStreamer.RestPolicy(30, 1, 2),
+                        Inf,
+                    )
+                    :returned
+                catch e
+                    e
+                end
+                @test timedwait(() -> istaskdone(fetching), 10.0) === :ok
+                r = istaskdone(fetching) ? fetch(fetching) : nothing
+                @test r isa VendorError && occursin("refusing to splice", r.msg)
+                @test off_hits[] == 1
+                @test timedwait(() -> off_whole[] + off_closed[] == 1, 10.0) === :ok
+                @test off_closed[] == 1 && off_whole[] == 0
+                @test off_sent[] <= 400_000
+                off_hits[] = 0
+                off_sent[] = 0
+                off_whole[] = 0
+                off_closed[] = 0
+                downloading = @async try
+                    MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$off_port/x",
+                        joinpath(dir, "off.bin"),
+                        MarketTickStreamer.RestPolicy(30, 1, 2),
+                    )
+                    :returned
+                catch e
+                    e
+                end
+                @test timedwait(() -> istaskdone(downloading), 10.0) === :ok
+                r = istaskdone(downloading) ? fetch(downloading) : nothing
+                @test r isa VendorError && occursin("refusing to splice", r.msg)
+                @test off_hits[] == 1
+                @test timedwait(() -> off_whole[] + off_closed[] == 1, 10.0) === :ok
+                @test off_closed[] == 1 && off_whole[] == 0
+                @test off_sent[] <= 400_000
+                @test !isfile(joinpath(dir, "off.bin")) &&
+                      !isfile(joinpath(dir, "off.bin.partial"))
+            finally
+                close(off_server)
+            end
+            # A host that serves the first chunk and then answers 404 fails to
+            # deliver the file; the download throws and keeps what it has, where it
+            # used to delete the partial file and report the file as absent.
+            gone_port = freeport(9037)
+            gone_hits = Threads.Atomic{Int}(0)
+            gone_server = HTTP.serve!("127.0.0.1", gone_port; verbose = false) do _
+                k = Threads.atomic_add!(gone_hits, 1) + 1
+                k == 1 && return HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-99999/400000"],
+                    payload[1:100_000],
+                )
+                HTTP.Response(404, "Not Found")
+            end
+            try
+                gone_path = joinpath(dir, "gone.bin")
+                err = try
+                    MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$gone_port/x",
+                        gone_path,
+                        MarketTickStreamer.RestPolicy(30, 1, 2);
+                        chunk_bytes = 100_000,
+                    )
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa VendorError && occursin("404", err.msg)
+                @test gone_hits[] == 2
+                @test read(gone_path * ".partial") == payload[1:100_000]
+                @test !isfile(gone_path)
+            finally
+                close(gone_server)
             end
             # What a response's head said of the file stands when its body's
             # connection fails after the last byte: the retry is answered 416, and

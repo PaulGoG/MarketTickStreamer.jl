@@ -280,6 +280,23 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         throw(HTTP.RequestError(HTTP.Request("GET", "/x"), InterruptException()))
     end
     @test calls[] == 1
+    # A failure of the package's own raised in a handler (a write the disk
+    # cannot take) arrives wrapped the same way. It is thrown as raised, not
+    # retried.
+    calls = Ref(0)
+    err = try
+        MarketTickStreamer._with_retry(MarketTickStreamer.RestPolicy(1, 1, 3)) do
+            calls[] += 1
+            throw(
+                HTTP.RequestError(HTTP.Request("GET", "/x"), ResourceError(:disk, "full")),
+            )
+        end
+        nothing
+    catch e
+        e
+    end
+    @test err isa ResourceError && err.resource === :disk && err.msg == "full"
+    @test calls[] == 1
     # Under a `stopped` predicate no try begins once it is true.
     calls = Ref(0)
     @test_throws InterruptException MarketTickStreamer._with_retry(
