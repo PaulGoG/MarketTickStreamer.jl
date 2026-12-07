@@ -1124,6 +1124,32 @@ Base.flush(io::FullDiskIO) =
             notify(release)
             @test timedwait(() -> istaskdone(stopper), 10.0) === :ok
             @test timedwait(() -> istaskdone(holder), 10.0) === :ok
+            # A try of `_fetch_range` writes under a lock of its own: a chunk
+            # arrives while the lock of the guard it was given is held elsewhere.
+            g = MarketTickStreamer._WriteGuard()
+            held = Base.Event()
+            release = Base.Event()
+            holder = Threads.@spawn lock(g.lock) do
+                notify(held)
+                wait(release)
+            end
+            wait(held)
+            own_fetch = @async try
+                MarketTickStreamer._fetch_range(
+                    "http://127.0.0.1:$port/f/own.gz",
+                    Int64(0),
+                    Int64(999),
+                    MarketTickStreamer.RestPolicy(10, 5, 0),
+                    Inf;
+                    guard = g,
+                )
+            catch e
+                e
+            end
+            @test timedwait(() -> istaskdone(own_fetch), 10.0) === :ok
+            @test (istaskdone(own_fetch) ? fetch(own_fetch) : nothing) == payload[1:1000]
+            notify(release)
+            @test timedwait(() -> istaskdone(holder), 10.0) === :ok
             g = MarketTickStreamer._WriteGuard()
             held = Base.Event()
             release = Base.Event()
