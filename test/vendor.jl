@@ -676,13 +676,18 @@ Base.close(s::BrokenStream) = throw(s.failure)
         router,
         "HEAD",
         "/f/{name}",
-        req -> HTTP.Response(
-            200,
-            [
-                "Content-Length" => string(length(payload)),
-                "x-goog-hash" => "crc32c=$crc_b64,md5=AAAA",
-            ],
-        ),
+        function (req)
+            # a URL the host does not know; every other name is announced
+            HTTP.getparams(req)["name"] == "unknown.gz" &&
+                return HTTP.Response(404, "Not Found")
+            return HTTP.Response(
+                200,
+                [
+                    "Content-Length" => string(length(payload)),
+                    "x-goog-hash" => "crc32c=$crc_b64,md5=AAAA",
+                ],
+            )
+        end,
     )
     HTTP.register!(
         router,
@@ -776,8 +781,42 @@ Base.close(s::BrokenStream) = throw(s.failure)
             @test read(p) == payload && !isfile(partial)
             @test ranges == ["bytes=1000000-9388607"]
             @test fetch_itch50(url, dir; policy) == p && ranges == ["bytes=1000000-9388607"]   # reused
-            @test fetch_itch50("http://127.0.0.1:$port/f/missing.gz", dir; policy) ===
+            # A URL the server does not know returns nothing. A file it announces
+            # and then answers 404 for is the server failing: the fetch throws, and
+            # the partial file of an earlier transfer is kept.
+            @test fetch_itch50("http://127.0.0.1:$port/f/unknown.gz", dir; policy) ===
                   nothing
+            announced_partial = joinpath(dir, "itch50", "missing.gz.partial")
+            write(announced_partial, payload[1:5000])
+            err = try
+                fetch_itch50("http://127.0.0.1:$port/f/missing.gz", dir; policy)
+            catch e
+                e
+            end
+            @test err isa VendorError && occursin("announced but missing", err.msg)
+            @test read(announced_partial) == payload[1:5000]
+            @test !isfile(joinpath(dir, "itch50", "missing.gz"))
+            rm(announced_partial)
+            # A 404 on the first request of a download: the file is reported absent
+            # and nothing is written; a partial file of an earlier call stays as it
+            # is, for the call that finds the host serving the file again.
+            absent = joinpath(dir, "absent.bin")
+            r404 = MarketTickStreamer._download_resumable(
+                "http://127.0.0.1:$port/f/missing.gz",
+                absent,
+                policy,
+            )
+            @test !r404.found && isempty(r404.headers)
+            @test !isfile(absent) && !isfile(absent * ".partial")
+            write(absent * ".partial", payload[1:5000])
+            r404 = MarketTickStreamer._download_resumable(
+                "http://127.0.0.1:$port/f/missing.gz",
+                absent,
+                policy,
+            )
+            @test !r404.found && isempty(r404.headers)
+            @test read(absent * ".partial") == payload[1:5000] && !isfile(absent)
+            rm(absent * ".partial")
             # IEX: index, feed selection, download, CRC-32C
             idx = iex_hist_index(Date(2020, 1, 2); api_base = api, policy)
             @test [e["feed"] for e in idx] == ["DEEP", "TOPS"]
