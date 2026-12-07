@@ -53,7 +53,9 @@ Notable changes to MarketTickStreamer.jl. The format follows
   (the checksums of the Binance and IEX files do). A smaller block failed in
   `flush`, and the failure was retried as one of the transport. Such a write
   now ends the download at once with a `ResourceError` (`resource = :disk`),
-  and the partial file stays a prefix of the remote file.
+  and the partial file stays a prefix of the remote file. A partial file that
+  cannot be created for want of an inode or of quota ends it the same way;
+  that failure too was retried as one of the transport.
 - A 404 in the middle of a transfer, after the host had served part of the
   file in the same call, deleted the partial file and reported the file as
   absent. It now throws a `VendorError` and keeps the partial file. A 404 on
