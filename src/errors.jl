@@ -32,8 +32,9 @@ Base.showerror(io::IO, e::MarketTickStreamerError) =
     ResourceError(resource, msg)
 
 A resource is short of what the operation needs. `resource` is `:disk` (free
-space on the data tree below `limits.min_free_disk_gb`), `:scratch` (no room
-for a spill compaction's scratch copy), `:heap` (live heap above
+space on the data tree below `limits.min_free_disk_gb`, or a vendor download
+whose write the disk cannot take), `:scratch` (no room for a spill
+compaction's scratch copy), `:heap` (live heap above
 `limits.max_live_heap_mb`) or `:memory` (a read that would exceed its share
 of free memory).
 """
@@ -61,8 +62,9 @@ end
 
 A vendor's service did not deliver what it lists or what was asked of it: no
 file listed for the date, a listed file missing, a Range request answered
-from the wrong offset, a download that stopped making progress. `source` is
-the URL. Nothing was written in its place; a later attempt may succeed.
+from the wrong offset, a file answered 404 in the middle of its transfer, a
+download that stopped making progress. `source` is the URL. Nothing was
+written in its place; a later attempt may succeed.
 """
 struct VendorError <: MarketTickStreamerError
     source::String

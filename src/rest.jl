@@ -122,7 +122,8 @@ const STOP_POLL_S = 0.1
 # no try begins once it is true: a failure that would have been retried throws
 # `InterruptException` instead, unlogged, and so does a backoff under way, at
 # its next look at the predicate. A failure that would not have been retried
-# is thrown as raised, stopped or not.
+# is thrown as raised, stopped or not. A `ResourceError` raised inside a
+# request's handler is thrown as raised and never retried.
 function _with_retry(f, policy::RestPolicy; stopped = nothing)
     for attempt in 0:policy.max_retries
         _is_stopped(stopped) && throw(InterruptException())
@@ -132,6 +133,10 @@ function _with_retry(f, policy::RestPolicy; stopped = nothing)
             # An interrupt that arrives inside a request comes out wrapped by
             # HTTP.jl as a transport error, which would be retried.
             has_wrapped_exception(e, InterruptException) && throw(InterruptException())
+            # So does a failure of the package's own raised in a handler, a
+            # write the disk cannot take: it is thrown as raised, not retried.
+            has_wrapped_exception(e, ResourceError) &&
+                throw(unwrap_exception_until(e, ResourceError))
             status = e isa HTTP.StatusError && e.status in RETRYABLE_STATUS
             ((status || _transient(e)) && attempt < policy.max_retries) || rethrow()
             ra =
@@ -290,17 +295,23 @@ end
 
 # The file writes of a download attempt that its caller can stop: once
 # `stopped` is set, under `lock`, the attempt opens and writes nothing more.
-# A guard made by `_child` shares its parent's lock and is stopped with it as
-# well: each try of an attempt writes under one, stopped when the try ends, so
-# that a request left running after its try timed out writes nothing once the
-# next try has begun.
+# A guard made by `_child` is stopped with its parent as well: each try of an
+# attempt writes under one, stopped when the try ends, so that a request left
+# running after its try timed out writes nothing once the next try has begun.
+# A child shares its parent's lock by default, which lets a stop of the parent
+# wait for a write of the child (the tries of `_download_resumable`). With
+# `own_lock = true` it is stopped with its parent through the flag alone and
+# has a lock of its own, for the tries of `_fetch_range`, whose parent's lock
+# nobody awaits and whose `_stop!` would otherwise wait behind the writes of
+# the other connections.
 struct _WriteGuard
     stopped::Threads.Atomic{Bool}
     lock::ReentrantLock
     parent::Union{Nothing,_WriteGuard}
 end
 _WriteGuard() = _WriteGuard(Threads.Atomic{Bool}(false), ReentrantLock(), nothing)
-_child(g::_WriteGuard) = _WriteGuard(Threads.Atomic{Bool}(false), g.lock, g)
+_child(g::_WriteGuard; own_lock::Bool = false) =
+    _WriteGuard(Threads.Atomic{Bool}(false), own_lock ? ReentrantLock() : g.lock, g)
 
 _stopped(g::_WriteGuard) = g.stopped[] || (g.parent !== nothing && _stopped(g.parent))
 # The flag is set before the lock is awaited, and the wait holds through
@@ -324,12 +335,38 @@ function _guarded(f, guard::_WriteGuard)
     end
 end
 
+# The errors of a write that mean the file cannot grow: the device is full,
+# the file would pass a size limit, a quota is spent.
+const DISK_FULL_ERRNO = (Libc.ENOSPC, Libc.EFBIG, Libc.EDQUOT)
+
 # `write` then `flush`: the bytes reach the file before the guard's lock is
 # released. An `IOStream` holds up to 32 KiB of small writes back, and its close
-# would write them after a stop.
+# would write them after a stop. A write the disk cannot take throws
+# `ResourceError`. Base reports one in two ways: `flush` throws for a block
+# that fit the stream's buffer, and `write` returns a short count with no error
+# for a larger one. Unchecked, a short count left the bytes out of a file that
+# later blocks still extended.
 function _write_through(io::IO, data)
-    n = write(io, data)
-    flush(io)
+    n = try
+        m = write(io, data)
+        flush(io)
+        m
+    catch e
+        (e isa SystemError && e.errnum in DISK_FULL_ERRNO) || rethrow()
+        throw(
+            ResourceError(
+                :disk,
+                "write to $(sprint(show, io)) failed: $(Libc.strerror(e.errnum))",
+            ),
+        )
+    end
+    n == sizeof(data) || throw(
+        ResourceError(
+            :disk,
+            "only $n of $(sizeof(data)) bytes written to $(sprint(show, io)): " *
+            "the disk is full, or the file has reached a size limit or a quota",
+        ),
+    )
     return n
 end
 
@@ -386,12 +423,15 @@ end
 # a whole request, so one request per chunk keeps a transfer of hours inside
 # the policy's timeouts, and a dropped connection costs one chunk, retried on
 # the policy's schedule. A server that ignores the range (200) streams the
-# whole body in one request; 404 returns `found = false` with nothing
-# written; 416 past the end means the partial file is already complete.
-# The body is read at no more than the policy's `max_download_rate`. With
-# `download_connections > 1`, once a 206 has named the total length the rest
-# is fetched on that many connections (`_download_parallel!`). Progress is
-# logged every `progress_s` seconds.
+# whole body in one request; a 404 on a file of which this call has received
+# nothing returns `found = false`, with nothing written and a `<path>.partial`
+# of an earlier call removed; a 404 after a 200 or 206 of the same call throws
+# `VendorError` and keeps the partial file; 416 past the end means the partial
+# file is already complete. A write the disk cannot take throws
+# `ResourceError`. The body is read at no more than the policy's
+# `max_download_rate`. With `download_connections > 1`, once a 206 has named
+# the total length the rest is fetched on that many connections
+# (`_download_parallel!`). Progress is logged every `progress_s` seconds.
 # Returns `(; found, headers)`, the headers of the last 200 or 206 response
 # (empty when there was none), for the caller's integrity check.
 # Each request runs in a task of the default pool, and HTTP.jl's tasks for it
@@ -413,6 +453,7 @@ function _download_resumable(
     found = true
     resp_headers = Pair{String,String}[]
     total = Int64(-1)                   # from Content-Range, once a 206 names it
+    served = false                      # a 200 or 206 has answered in this call
     mark = Ref((time(), isfile(tmp) ? filesize(tmp) : Int64(0)))
     progress(bytes) = _log_progress!(mark, path, bytes, total, progress_s)
     while true
@@ -427,6 +468,11 @@ function _download_resumable(
                 policy,
                 Int64(chunk_bytes);
                 progress,
+            )
+            # Every chunk was appended whole, or the transfer has thrown: a
+            # file that did not grow would be asked for again without end.
+            filesize(tmp) > before || throw(
+                VendorError(String(url), "no progress downloading $url at byte $before"),
             )
             continue
         end
@@ -484,6 +530,8 @@ function _download_resumable(
                                 start = _content_range_start(range)
                                 if start != have
                                     bad_start = start           # raised outside the handler: not a transport error
+                                    # Closed unread, as in `_fetch_range`.
+                                    close(http)
                                 else
                                     try_total = _content_range_total(range)
                                     _open_guarded(tmp, "a", tguard) do f
@@ -517,7 +565,7 @@ function _download_resumable(
                     _stop!(tguard)
                     # What the response's head said of the file stands, whatever
                     # became of its body.
-                    try_headers === nothing || (resp_headers = try_headers)
+                    try_headers === nothing || (resp_headers = try_headers; served = true)
                     try_total === nothing || (total = try_total)
                 end
                 # Raised here and not inside the handler: an exception thrown there
@@ -532,6 +580,17 @@ function _download_resumable(
                         "refusing to splice",
                     ),
                 )
+                # A 404 for a file this call has received part of: the host
+                # fails to deliver it. The partial file stays for a later call.
+                !try_found &&
+                    served &&
+                    throw(
+                        VendorError(
+                            String(url),
+                            "$url answered 404 in the middle of a transfer; " *
+                            "the partial file is kept",
+                        ),
+                    )
                 # The request has returned: its verdict stands.
                 found = try_found
                 done = try_done
@@ -560,7 +619,9 @@ end
 # memory held at about `3n` chunks. The rate cap is shared
 # out evenly. The first failure (after the policy's retries) ends the
 # transfer and is rethrown; a request in flight closes its stream at its next
-# block, and no connection begins another try.
+# block, and no connection begins another try. A chunk the disk cannot take
+# ends the transfer with a `ResourceError`, the file still a prefix of the
+# remote one.
 # `progress` is called with the length of `tmp` after each append.
 #
 # The connections run in the default pool. Julia throws an interrupt in the
@@ -642,7 +703,7 @@ function _download_parallel!(
                 end
                 pop!(fetched, k)
             end
-            open(f -> write(f, chunk), tmp, "a")
+            open(f -> _write_through(f, chunk), tmp, "a")
             @lock cond begin
                 written[] = k
                 notify(cond)
@@ -662,11 +723,13 @@ end
 
 # Bytes `a:b` of `url` at no more than `rate` bytes per second, in one Range
 # request retried on the policy's schedule from the last byte received. Only a
-# 206 that starts where asked is accepted. Under a stopped `guard` it begins no
-# further try, and a request in flight is refused its next block. Each try
-# writes to the chunk's buffer under a guard of its own, stopped when the try
-# ends, as in `_download_resumable`: a request left running after its try timed
-# out adds nothing once the next try has read where to resume.
+# 206 that starts where asked is accepted; the stream of a 200, or of a 206
+# from another offset, is closed unread before the response is refused. Under
+# a stopped `guard` it begins no further try, and a request in flight is
+# refused its next block. Each try writes to the chunk's buffer under a guard
+# of its own, with a lock of its own, stopped when the try ends, as in
+# `_download_resumable`: a request left running after its try timed out adds
+# nothing once the next try has read where to resume.
 function _fetch_range(
     url::AbstractString,
     a::Int64,
@@ -685,7 +748,7 @@ function _fetch_range(
             from > b && return nothing
             resp = HTTP.Response(0)
             start = Int64(-1)
-            tguard = _child(guard)
+            tguard = _child(guard; own_lock = true)
             try
                 HTTP.open(
                     "GET",
@@ -699,10 +762,19 @@ function _fetch_range(
                     _closing_on_failure(http) do
                         HTTP.startread(http)
                         resp = http.message
+                        # A body refused below is closed unread: left unread,
+                        # HTTP.jl would read it, which may be the whole file, to
+                        # its end or to the read timeout, outside the rate cap.
                         if resp.status == 206
                             start =
                                 _content_range_start(HTTP.header(resp, "Content-Range", ""))
-                            start == from && _paced_copy!(buf, http, rate; guard = tguard)
+                            if start == from
+                                _paced_copy!(buf, http, rate; guard = tguard)
+                            else
+                                close(http)
+                            end
+                        elseif resp.status == 200
+                            close(http)
                         end
                     end
                 end
@@ -761,12 +833,28 @@ _chunk_timeout(
     rate::Float64 = policy.max_download_rate,
 ) = policy.request_timeout_s + ceil(Int, 1.25 * chunk_bytes / min(50_000.0, rate))
 
+# The pause that keeps a transfer on the schedule of its rate cap. Under a
+# `guard` it ends once the guard is stopped, with the `InterruptException` a
+# refused write throws: a stopped request closes its stream within about
+# `STOP_POLL_S`, not after a pause that a block of megabytes makes long.
+_pause(delay::Real, ::Nothing) = sleep(delay)
+function _pause(delay::Real, guard::_WriteGuard)
+    until = time() + delay
+    while true
+        _stopped(guard) && throw(InterruptException())
+        left = until - time()
+        left > 0 || return nothing
+        sleep(min(left, STOP_POLL_S))
+    end
+end
+
 # Copy a response body to `io` at no more than `rate` bytes per second,
 # measured from the start of the request: whenever the bytes received run
 # ahead of that schedule the reader sleeps, and TCP flow control holds the
-# sender back. Pacing per request means a stall or a retry backoff earns no
-# burst afterwards. Under a `guard`, each write reaches `io` under its lock,
-# and none is made once the guard is stopped.
+# sender back; under a `guard` the pause ends when the guard is stopped.
+# Pacing per request means a stall or a retry backoff earns no burst
+# afterwards. Under a `guard`, each write reaches `io` under its lock, and
+# none is made once the guard is stopped.
 function _paced_copy!(
     io::IO,
     http,
@@ -782,7 +870,7 @@ function _paced_copy!(
             _guarded(() -> _write_through(io, data), guard)
         if isfinite(rate)
             ahead = n / rate - (time() - t0)
-            ahead > 0 && sleep(ahead)
+            ahead > 0 && _pause(ahead, guard)
         end
     end
     return n
