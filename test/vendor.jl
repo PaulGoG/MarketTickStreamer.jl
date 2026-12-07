@@ -664,6 +664,21 @@ struct BrokenStream
 end
 Base.close(s::BrokenStream) = throw(s.failure)
 
+# An `IO` that takes every write and whose `close` throws the `SystemError` of
+# `errno`, as that of a file on a network filesystem that reports a full disk
+# only then. `closes` counts the calls.
+struct CloseFailsIO <: IO
+    errno::Int
+    closes::Base.RefValue{Int}
+end
+CloseFailsIO(errno) = CloseFailsIO(errno, Ref(0))
+Base.unsafe_write(::CloseFailsIO, ::Ptr{UInt8}, n::UInt) = Int(n)
+Base.flush(::CloseFailsIO) = nothing
+function Base.close(io::CloseFailsIO)
+    io.closes[] += 1
+    throw(SystemError("close", io.errno))
+end
+
 @testset "fetch: resumable Range downloads, announced sizes, CRC-32C" begin
     payload = rand(Xoshiro(3), UInt8, 3 * 1024 * 1024 + 123)
     crc = string(crc32c(payload); base = 16, pad = 8)
@@ -704,6 +719,15 @@ Base.close(s::BrokenStream) = throw(s.failure)
                 return HTTP.Response(403, "Forbidden")
             # a host that answers a range without saying which
             name == "norange.gz" && return HTTP.Response(206, payload[1:1000])
+            # a host that serves the first megabyte and then loses the file
+            if name == "vanishing.gz"
+                startswith(r, "bytes=0-") || return HTTP.Response(404, "Not Found")
+                return HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-999999/$(length(payload))"],
+                    payload[1:1_000_000],
+                )
+            end
             # a host that ignores the requested start: the client must not splice
             name == "misaligned.gz" && return HTTP.Response(
                 206,
@@ -796,7 +820,20 @@ Base.close(s::BrokenStream) = throw(s.failure)
             @test err isa VendorError && occursin("announced but missing", err.msg)
             @test read(announced_partial) == payload[1:5000]
             @test !isfile(joinpath(dir, "itch50", "missing.gz"))
-            rm(announced_partial)
+            rm(announced_partial; force = true)
+            # A file the server announces, serves the first megabyte of and then
+            # answers 404 for: the fetch throws and the megabyte stays.
+            vanishing_partial = joinpath(dir, "itch50", "vanishing.gz.partial")
+            err = try
+                fetch_itch50("http://127.0.0.1:$port/f/vanishing.gz", dir; policy)
+            catch e
+                e
+            end
+            @test err isa VendorError && occursin("404", err.msg)
+            @test isfile(vanishing_partial) &&
+                  read(vanishing_partial) == payload[1:1_000_000]
+            @test !isfile(joinpath(dir, "itch50", "vanishing.gz"))
+            rm(vanishing_partial; force = true)
             # A 404 on the first request of a download: the file is reported absent
             # and nothing is written; a partial file of an earlier call stays as it
             # is, for the call that finds the host serving the file again.
@@ -816,7 +853,7 @@ Base.close(s::BrokenStream) = throw(s.failure)
             )
             @test !r404.found && isempty(r404.headers)
             @test read(absent * ".partial") == payload[1:5000] && !isfile(absent)
-            rm(absent * ".partial")
+            rm(absent * ".partial"; force = true)
             # IEX: index, feed selection, download, CRC-32C
             idx = iex_hist_index(Date(2020, 1, 2); api_base = api, policy)
             @test [e["feed"] for e in idx] == ["DEEP", "TOPS"]
@@ -1368,6 +1405,65 @@ Base.close(s::BrokenStream) = throw(s.failure)
                 "a",
                 (path, mode) -> throw(SystemError("opening file $path", Libc.EACCES)),
             )
+            # The guarded open closes its file and reports a full disk that shows
+            # only at the close, as a network filesystem may; a failure of the
+            # body is passed on whatever the close then meets; an open that finds
+            # no space is reported through the same check.
+            for code in (Libc.ENOSPC, Libc.EFBIG, Libc.EDQUOT)
+                failing = CloseFailsIO(code)
+                err = try
+                    MarketTickStreamer._open_guarded(
+                        io -> MarketTickStreamer._write_through(io, b"abc"),
+                        "/data/x.partial",
+                        "a",
+                        nothing,
+                        (path, mode) -> failing,
+                    )
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test err isa ResourceError && occursin("/data/x.partial", err.msg)
+                @test failing.closes[] == 1
+            end
+            failing = CloseFailsIO(Libc.EIO)
+            @test_throws SystemError MarketTickStreamer._open_guarded(
+                io -> MarketTickStreamer._write_through(io, b"abc"),
+                "/data/x.partial",
+                "a",
+                nothing,
+                (path, mode) -> failing,
+            )
+            failing = CloseFailsIO(Libc.ENOSPC)
+            @test_throws ArgumentError MarketTickStreamer._open_guarded(
+                io -> throw(ArgumentError("refused")),
+                "/data/x.partial",
+                "a",
+                nothing,
+                (path, mode) -> failing,
+            )
+            @test failing.closes[] == 1
+            err = try
+                MarketTickStreamer._open_guarded(
+                    io -> 1,
+                    "/data/x.partial",
+                    "a",
+                    nothing,
+                    (path, mode) ->
+                        throw(SystemError("opening file $path", Libc.ENOSPC)),
+                )
+            catch e
+                e
+            end
+            @test err isa ResourceError && err.resource === :disk
+            guarded_path = joinpath(dir, "guarded.bin")
+            @test MarketTickStreamer._open_guarded(
+                io -> MarketTickStreamer._write_through(io, b"abc"),
+                guarded_path,
+                "a",
+                nothing,
+            ) == 3
+            @test read(guarded_path) == b"abc"
             # The close of an unread response drops what closing a broken stream
             # throws, an interrupt excepted; a handler's failure is passed on as
             # raised whatever its close meets.
@@ -2136,6 +2232,41 @@ Base.close(s::BrokenStream) = throw(s.failure)
                     close(null_server)
                     rm(null_partial; force = true)
                 end
+            end
+            # The same on several connections: once the first chunk has named the
+            # length, the connections of the parallel pass are answered 404. The
+            # download throws and the first chunk stays.
+            pgone_port = freeport(9045)
+            pgone_hits = Threads.Atomic{Int}(0)
+            pgone_server = HTTP.serve!("127.0.0.1", pgone_port; verbose = false) do _
+                k = Threads.atomic_add!(pgone_hits, 1) + 1
+                k == 1 && return HTTP.Response(
+                    206,
+                    ["Content-Range" => "bytes 0-99999/400000"],
+                    payload[1:100_000],
+                )
+                HTTP.Response(404, "Not Found")
+            end
+            try
+                pgone_path = joinpath(dir, "pgone.bin")
+                pgone = @async try
+                    MarketTickStreamer._download_resumable(
+                        "http://127.0.0.1:$pgone_port/x",
+                        pgone_path,
+                        MarketTickStreamer.RestPolicy(30, 1, 0; download_connections = 2);
+                        chunk_bytes = 100_000,
+                    )
+                    :returned
+                catch e
+                    e
+                end
+                @test timedwait(() -> istaskdone(pgone), 20.0) === :ok
+                r = istaskdone(pgone) ? fetch(pgone) : nothing
+                @test r isa VendorError && occursin("status 404", r.msg)
+                @test read(pgone_path * ".partial") == payload[1:100_000]
+                @test !isfile(pgone_path)
+            finally
+                close(pgone_server)
             end
             # What a response's head said of the file stands when its body's
             # connection fails after the last byte: the retry is answered 416, and
