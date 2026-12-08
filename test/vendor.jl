@@ -642,14 +642,16 @@ end
 
 # `step()` in a loop for `seconds`. With `signal`, the process first sends
 # itself the interrupt signal, which Julia delivers to the task running on the
-# first thread at one of its next safepoints: at a random point of the loop.
-# Returns whether an interrupt ended the loop.
+# first thread at one of its next safepoints: at a random point of the loop,
+# and at the latest at the safepoint that ends each pass, whatever `step`
+# compiles to. Returns whether an interrupt ended the loop.
 function spin(step, seconds; signal::Bool)
     try
         signal && ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
         t = time()
         while time() - t < seconds
             step()
+            GC.safepoint()
         end
         return false
     catch e
@@ -1230,16 +1232,24 @@ end
             # A body under `_guarded` runs with the guard's lock held, and a stop
             # that begins while it runs returns only after it has ended. The
             # body holds its thread without yielding, as a write in a system
-            # call does.
+            # call does. The stop begins beside it wherever another thread can
+            # run it, which the second answer records: on a single thread it
+            # cannot begin before the body has ended, and the third answer
+            # shows nothing there.
             g = MarketTickStreamer._WriteGuard()
             stopper_ref = Ref{Task}()
+            stop_begun = Threads.Atomic{Bool}(false)
             during = MarketTickStreamer._guarded(g) do
                 locked = islocked(g.lock)
-                stopper_ref[] = Threads.@spawn MarketTickStreamer._stop!(g)
+                stopper_ref[] = Threads.@spawn begin
+                    stop_begun[] = true
+                    MarketTickStreamer._stop!(g)
+                end
                 Libc.systemsleep(0.3)
-                (locked, istaskdone(stopper_ref[]))
+                (locked, stop_begun[], istaskdone(stopper_ref[]))
             end
-            @test during == (true, false)
+            beside = Threads.threadpool() === :interactive || Threads.nthreads(:default) > 1
+            @test during == (true, beside, false)
             @test timedwait(() -> istaskdone(stopper_ref[]), 10.0) === :ok
             @test MarketTickStreamer._stopped(g) && !islocked(g.lock)
             # An interrupt signal taken by the task that writes under a guard, in
@@ -1248,12 +1258,10 @@ end
             # and releasing the lock until the interrupt is thrown, so that the
             # signal lands at a random point of that cycle: under a lock taken
             # with `@lock`, about one signal in four left it held. Julia
-            # delivers the signal to the task on the first thread, which is this
-            # one when the suite runs with an interactive thread; elsewhere the
-            # case is skipped.
-            if Sys.isunix() &&
-               Threads.threadpool() === :interactive &&
-               Threads.threadid() == 1
+            # delivers the signal to the task running on the first thread: this
+            # one, with or without an interactive thread, as long as it runs
+            # there.
+            if Sys.isunix() && Threads.threadid() == 1
                 Base.exit_on_sigint(false)
                 guards = [MarketTickStreamer._WriteGuard() for _ in 1:100]
                 current = Ref(first(guards))
@@ -1266,6 +1274,8 @@ end
                 end
                 @test interrupted == 100
                 @test count(guard -> islocked(guard.lock), guards) == 0
+            else
+                @test_skip "an interrupt signal at the release of the guard's lock: the test task is not on the first thread of a Unix process"
             end
             # A try of `_fetch_range` writes under a lock of its own: a chunk
             # arrives while the lock of the guard it was given is held elsewhere.
@@ -2481,6 +2491,55 @@ end
                 notify(cfail_answer)
                 notify(cfail_hold)
                 close(cfail_server)
+            end
+            # No connection asks for a chunk more than `2n` chunks ahead of the
+            # file, and the file's progress lets it go on. Two connections, twelve
+            # chunks, the caller held inside `progress` after the first append:
+            # chunks 1 to 5 are asked for and no other, however long the caller
+            # is held. Released, the transfer completes with every chunk asked
+            # for once.
+            win_port = freeport(9041)
+            win_bytes = UInt8[(7i) % 251 for i in 0:11_999]
+            win_starts = Int[]
+            win_lock = ReentrantLock()
+            win_hold = Base.Event()
+            win_server = HTTP.serve!("127.0.0.1", win_port; verbose = false) do req
+                m = match(r"bytes=(\d+)-(\d+)", HTTP.header(req, "Range"))
+                a, b = parse(Int, m[1]), parse(Int, m[2])
+                lock(() -> push!(win_starts, a), win_lock)
+                return HTTP.Response(
+                    206,
+                    [
+                        "Content-Range" => "bytes $a-$b/12000",
+                        "Content-Length" => string(b - a + 1),
+                    ],
+                    win_bytes[(a+1):(b+1)],
+                )
+            end
+            try
+                win_tmp = joinpath(dir, "window.bin.partial")
+                asked = () -> lock(() -> sort(win_starts), win_lock)
+                caller = @async MarketTickStreamer._download_parallel!(
+                    "http://127.0.0.1:$win_port/x",
+                    win_tmp,
+                    Int64(0),
+                    Int64(12_000),
+                    MarketTickStreamer.RestPolicy(30, 1, 0; download_connections = 2),
+                    Int64(1000);
+                    progress = _ -> wait(win_hold),
+                )
+                @test timedwait(() -> length(asked()) >= 5, 30.0) === :ok
+                sleep(0.5)                  # fifty looks of a connection waiting for the file
+                @test asked() == [0, 1000, 2000, 3000, 4000]
+                @test !istaskdone(caller)
+                notify(win_hold)
+                @test timedwait(() -> istaskdone(caller), 30.0) === :ok
+                @test !istaskfailed(caller)
+                @test asked() == collect(0:1000:11_000)
+                @test isfile(win_tmp) && read(win_tmp) == win_bytes
+            finally
+                notify(win_hold)
+                close(win_server)
             end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
