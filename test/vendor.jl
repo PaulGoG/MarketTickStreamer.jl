@@ -640,6 +640,24 @@ end
     end
 end
 
+# `step()` in a loop for `seconds`. With `signal`, the process first sends
+# itself the interrupt signal, which Julia delivers to the task running on the
+# first thread at one of its next safepoints: at a random point of the loop.
+# Returns whether an interrupt ended the loop.
+function spin(step, seconds; signal::Bool)
+    try
+        signal && ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+        t = time()
+        while time() - t < seconds
+            step()
+        end
+        return false
+    catch e
+        e isa InterruptException || rethrow()
+        return true
+    end
+end
+
 # An `IO` that stores at most `room` bytes and reports the rest by a short
 # count alone, as an `IOStream` does on a full disk for a block above its
 # buffer. A `flush_errno` other than 0 makes `flush` throw the `SystemError` of
@@ -1209,6 +1227,46 @@ end
             notify(release)
             @test timedwait(() -> istaskdone(stopper), 10.0) === :ok
             @test timedwait(() -> istaskdone(holder), 10.0) === :ok
+            # A body under `_guarded` runs with the guard's lock held, and a stop
+            # that begins while it runs returns only after it has ended. The
+            # body holds its thread without yielding, as a write in a system
+            # call does.
+            g = MarketTickStreamer._WriteGuard()
+            stopper_ref = Ref{Task}()
+            during = MarketTickStreamer._guarded(g) do
+                locked = islocked(g.lock)
+                stopper_ref[] = Threads.@spawn MarketTickStreamer._stop!(g)
+                Libc.systemsleep(0.3)
+                (locked, istaskdone(stopper_ref[]))
+            end
+            @test during == (true, false)
+            @test timedwait(() -> istaskdone(stopper_ref[]), 10.0) === :ok
+            @test MarketTickStreamer._stopped(g) && !islocked(g.lock)
+            # An interrupt signal taken by the task that writes under a guard, in
+            # the instant it releases the guard's lock, does not leave the lock
+            # held. The task sends its own process the signal and goes on taking
+            # and releasing the lock until the interrupt is thrown, so that the
+            # signal lands at a random point of that cycle: under a lock taken
+            # with `@lock`, about one signal in four left it held. Julia
+            # delivers the signal to the task on the first thread, which is this
+            # one when the suite runs with an interactive thread; elsewhere the
+            # case is skipped.
+            if Sys.isunix() &&
+               Threads.threadpool() === :interactive &&
+               Threads.threadid() == 1
+                Base.exit_on_sigint(false)
+                guards = [MarketTickStreamer._WriteGuard() for _ in 1:100]
+                current = Ref(first(guards))
+                cycle = () -> MarketTickStreamer._guarded(() -> nothing, current[])
+                spin(cycle, 0.05; signal = false)   # compiled before the first signal
+                interrupted = 0
+                for guard in guards
+                    current[] = guard
+                    interrupted += spin(cycle, 5.0; signal = true)
+                end
+                @test interrupted == 100
+                @test count(guard -> islocked(guard.lock), guards) == 0
+            end
             # A try of `_fetch_range` writes under a lock of its own: a chunk
             # arrives while the lock of the guard it was given is held elsewhere.
             g = MarketTickStreamer._WriteGuard()
@@ -1257,17 +1315,19 @@ end
             # Two interrupts in the wait for an attempt: the first stops the guard,
             # the second lands while the stop awaits the lock of a write in
             # progress. The call ends only after that write has reached the file.
+            # A task that holds the guard's lock itself stands in for the write:
+            # a body under `_guarded` must not wait.
             g = MarketTickStreamer._WriteGuard()
             partial = joinpath(dir, "two-interrupts.bin.partial")
             touch(partial)
             entered = Threads.Atomic{Bool}(false)
             release = Base.Event()
-            holder = Threads.@spawn MarketTickStreamer._guarded(g) do
+            holder = Threads.@spawn lock(g.lock) do
                 entered[] = true
                 wait(release)
                 open(io -> write(io, b"late"), partial, "a")
             end
-            # bounded: a guard that refused or never ran the write fails here
+            # bounded: a holder that never took the lock fails here
             @test timedwait(() -> entered[], 10.0) === :ok
             caller = @async try
                 MarketTickStreamer._await_attempt(() -> wait(release), g)

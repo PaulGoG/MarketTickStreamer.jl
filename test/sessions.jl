@@ -605,10 +605,52 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         l,
     )
     @test runs[] == 1 && !islocked(l)
-    # The lock of a condition, as a parallel download takes it.
-    c = Threads.Condition()
-    @test MarketTickStreamer._lock_through_interrupts(() -> islocked(c), c) === true
-    @test !islocked(c)
+    # A wait for a change of what a lock protects, as a parallel download
+    # waits for a chunk: the look is repeated under the lock until it returns
+    # something other than `nothing`.
+    l = ReentrantLock()
+    looks = Ref(0)
+    answer = MarketTickStreamer._poll_under(l) do
+        looks[] += 1
+        islocked(l) || error("looked without the lock")
+        looks[] >= 3 ? :ready : nothing
+    end
+    @test answer === :ready
+    @test looks[] == 3 && !islocked(l)
+    # `false` is an answer and ends the wait.
+    @test MarketTickStreamer._poll_under(() -> false, l) === false
+    # The lock is free between two looks: another task takes it, changes what
+    # it protects, and the wait ends with what the next look returns.
+    ready = Ref(false)
+    waiter = @async MarketTickStreamer._poll_under(() -> ready[] ? :go : nothing, l)
+    sleep(0.1)
+    @test !istaskdone(waiter)
+    took = timedwait(() -> trylock(l), 5.0) === :ok
+    @test took
+    ready[] = true
+    took && unlock(l)
+    @test timedwait(() -> istaskdone(waiter), 10.0) === :ok
+    @test (istaskdone(waiter) ? fetch(waiter) : nothing) === :go
+    # A failure of the look is thrown as raised, the lock free.
+    @test_throws ArgumentError MarketTickStreamer._poll_under(
+        () -> throw(ArgumentError("refused")),
+        l,
+    )
+    @test !islocked(l)
+    # An interrupt in the pause between two looks ends the wait with the lock
+    # free, and nothing looks again.
+    polled = Threads.Atomic{Int}(0)
+    waiter = @async MarketTickStreamer._poll_under(
+        () -> (Threads.atomic_add!(polled, 1); nothing),
+        l,
+    )
+    sleep(0.2)
+    istaskdone(waiter) || schedule(waiter, InterruptException(); error = true)
+    @test timedwait(() -> istaskdone(waiter), 10.0) === :ok
+    @test waiter.exception isa InterruptException
+    settled = polled[]
+    sleep(0.1)
+    @test settled > 1 && polled[] == settled && !islocked(l)
     # Two interrupts while the lock is awaited: both are held back, and the
     # body runs once.
     l = ReentrantLock()
