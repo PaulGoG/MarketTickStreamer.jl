@@ -1257,10 +1257,10 @@ end
             # held. The task sends its own process the signal and goes on taking
             # and releasing the lock until the interrupt is thrown, so that the
             # signal lands at a random point of that cycle: under a lock taken
-            # with `@lock`, about one signal in four left it held. Julia
-            # delivers the signal to the task running on the first thread: this
-            # one, with or without an interactive thread, as long as it runs
-            # there.
+            # with `@lock`, a quarter to a third of the signals left it held.
+            # Julia delivers the signal to the task running on the first thread:
+            # this one, with or without an interactive thread, as long as it
+            # runs there.
             if Sys.isunix() && Threads.threadid() == 1
                 Base.exit_on_sigint(false)
                 guards = [MarketTickStreamer._WriteGuard() for _ in 1:100]
@@ -2498,7 +2498,7 @@ end
             # chunks 1 to 5 are asked for and no other, however long the caller
             # is held. Released, the transfer completes with every chunk asked
             # for once.
-            win_port = freeport(9041)
+            win_port = freeport(9047)
             win_bytes = UInt8[(7i) % 251 for i in 0:11_999]
             win_starts = Int[]
             win_lock = ReentrantLock()
@@ -2516,31 +2516,38 @@ end
                     win_bytes[(a+1):(b+1)],
                 )
             end
+            win_tmp = joinpath(dir, "window.bin.partial")
+            asked = () -> lock(() -> sort(win_starts), win_lock)
+            win_caller = @async MarketTickStreamer._download_parallel!(
+                "http://127.0.0.1:$win_port/x",
+                win_tmp,
+                Int64(0),
+                Int64(12_000),
+                MarketTickStreamer.RestPolicy(30, 1, 0; download_connections = 2),
+                Int64(1000);
+                progress = _ -> wait(win_hold),
+            )
             try
-                win_tmp = joinpath(dir, "window.bin.partial")
-                asked = () -> lock(() -> sort(win_starts), win_lock)
-                caller = @async MarketTickStreamer._download_parallel!(
-                    "http://127.0.0.1:$win_port/x",
-                    win_tmp,
-                    Int64(0),
-                    Int64(12_000),
-                    MarketTickStreamer.RestPolicy(30, 1, 0; download_connections = 2),
-                    Int64(1000);
-                    progress = _ -> wait(win_hold),
-                )
                 @test timedwait(() -> length(asked()) >= 5, 30.0) === :ok
                 sleep(0.5)                  # fifty looks of a connection waiting for the file
                 @test asked() == [0, 1000, 2000, 3000, 4000]
-                @test !istaskdone(caller)
+                @test !istaskdone(win_caller)
                 notify(win_hold)
-                @test timedwait(() -> istaskdone(caller), 30.0) === :ok
-                @test !istaskfailed(caller)
+                @test timedwait(() -> istaskdone(win_caller), 30.0) === :ok
+                @test !istaskfailed(win_caller)
                 @test asked() == collect(0:1000:11_000)
                 @test isfile(win_tmp) && read(win_tmp) == win_bytes
             finally
                 notify(win_hold)
+                # A transfer that does not end is ended here with an interrupt:
+                # its caller and its connections would otherwise go on looking
+                # for chunks until the process exits.
+                timedwait(() -> istaskdone(win_caller), 5.0) === :ok ||
+                    schedule(win_caller, InterruptException(); error = true)
                 close(win_server)
             end
+            # The transfer has ended, whichever way.
+            @test timedwait(() -> istaskdone(win_caller), 10.0) === :ok
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")
