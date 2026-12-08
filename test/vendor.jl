@@ -664,19 +664,21 @@ struct BrokenStream
 end
 Base.close(s::BrokenStream) = throw(s.failure)
 
-# An `IO` that takes every write and whose `close` throws the `SystemError` of
-# `errno`, as that of a file on a network filesystem that reports a full disk
-# only then. `closes` counts the calls.
+# An `IO` that takes every write and whose `close` throws `failure`: given an
+# error number, the `SystemError` of that number, as the close of a file on a
+# network filesystem that reports a full disk only then. `closes` counts the
+# calls.
 struct CloseFailsIO <: IO
-    errno::Int
+    failure::Exception
     closes::Base.RefValue{Int}
 end
-CloseFailsIO(errno) = CloseFailsIO(errno, Ref(0))
+CloseFailsIO(failure::Exception) = CloseFailsIO(failure, Ref(0))
+CloseFailsIO(errno::Integer) = CloseFailsIO(SystemError("close", errno))
 Base.unsafe_write(::CloseFailsIO, ::Ptr{UInt8}, n::UInt) = Int(n)
 Base.flush(::CloseFailsIO) = nothing
 function Base.close(io::CloseFailsIO)
     io.closes[] += 1
-    throw(SystemError("close", io.errno))
+    throw(io.failure)
 end
 
 @testset "fetch: resumable Range downloads, announced sizes, CRC-32C" begin
@@ -1434,7 +1436,31 @@ end
                 nothing,
                 (path, mode) -> failing,
             )
-            failing = CloseFailsIO(Libc.ENOSPC)
+            # A body that fails: a close that reports a full disk is the failure
+            # passed on, since a failure of the transport would be retried onto
+            # bytes the close has just reported as not stored; any other failure of
+            # the close is dropped and the body's passed on.
+            for body in (
+                io -> throw(ArgumentError("refused")),
+                io -> throw(Base.IOError("connection reset", 0)),
+                io -> throw(ResourceError(:disk, "short")),
+            )
+                failing = CloseFailsIO(Libc.ENOSPC)
+                err = try
+                    MarketTickStreamer._open_guarded(
+                        body,
+                        "/data/x.partial",
+                        "a",
+                        nothing,
+                        (path, mode) -> failing,
+                    )
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test failing.closes[] == 1
+            end
+            failing = CloseFailsIO(Libc.EIO)
             @test_throws ArgumentError MarketTickStreamer._open_guarded(
                 io -> throw(ArgumentError("refused")),
                 "/data/x.partial",
@@ -1443,6 +1469,36 @@ end
                 (path, mode) -> failing,
             )
             @test failing.closes[] == 1
+            failing = CloseFailsIO(Libc.EIO)
+            @test_throws Base.IOError MarketTickStreamer._open_guarded(
+                io -> throw(Base.IOError("connection reset", 0)),
+                "/data/x.partial",
+                "a",
+                nothing,
+                (path, mode) -> failing,
+            )
+            @test failing.closes[] == 1
+            # An interrupt thrown by the close is passed on, whatever the body did.
+            for body in (
+                io -> MarketTickStreamer._write_through(io, b"abc"),
+                io -> throw(ArgumentError("refused")),
+                io -> throw(ResourceError(:disk, "short")),
+            )
+                failing = CloseFailsIO(InterruptException())
+                err = try
+                    MarketTickStreamer._open_guarded(
+                        body,
+                        "/data/x.partial",
+                        "a",
+                        nothing,
+                        (path, mode) -> failing,
+                    )
+                catch e
+                    e
+                end
+                @test err isa InterruptException
+                @test failing.closes[] == 1
+            end
             err = try
                 MarketTickStreamer._open_guarded(
                     io -> 1,
