@@ -6,6 +6,23 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.2] - 2026-12-08
+
+Corrections to vendor downloads: what a stop leaves running, and three faults
+that the downloader has had since its first versions (0.4.0 to 0.8.0). A
+stopped download now closes its request in flight where HTTP.jl read the chunk
+to its end, and an attempt waiting out a retry ends at once. A write that the
+disk could not take went unnoticed: the transfer asked for the same bytes
+without end on several connections, or left a file of the announced size with
+bytes displaced where space returned; it now ends with a `ResourceError`. A
+404 no longer deletes a partial file, and a 200 or 206 that is refused is
+closed, not read to its end. Where a host contradicts itself, two calls that
+returned now throw a `VendorError`: `fetch_itch50` for a file the server
+announces and then answers 404 for, and a Binance bulk backfill for a day
+whose checksum file is cut off and then answered 404; both reported no file
+for the day. No file, configuration key, status or exported name is added,
+removed or redefined.
+
 ### Changed
 - A stopped vendor download ends its request in flight: the request closes its
   connection at its next read of the response, on one connection as on
@@ -1438,7 +1455,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.2...HEAD
+[2.4.2]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...v2.4.0
 [2.3.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.0...v2.3.1
