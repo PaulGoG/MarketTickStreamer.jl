@@ -293,6 +293,24 @@ function _lock_through_interrupts(f, l)
     return value[]
 end
 
+# The pause between two looks at the state of a parallel transfer by a task
+# that waits for it to change, in seconds.
+const HANDOVER_POLL_S = 0.01
+
+# `f()` under `l`, taken through interrupts, again every `HANDOVER_POLL_S`
+# until it returns something other than `nothing`, which is returned: the wait
+# of a task for a change of what `l` protects. `l` is held for the look alone
+# and never across the pause, so that an interrupt in the wait leaves it
+# free. A failure of `f`, or an interrupt, is thrown as
+# `_lock_through_interrupts` throws it.
+function _poll_under(f, l)
+    while true
+        value = _lock_through_interrupts(f, l)
+        value === nothing || return value
+        sleep(HANDOVER_POLL_S)
+    end
+end
+
 # The file writes of a download attempt that its caller can stop: once
 # `stopped` is set, under `lock`, the attempt opens and writes nothing more.
 # A guard made by `_child` is stopped with its parent as well: each try of an
@@ -326,10 +344,14 @@ end
 # `f()` under `guard`'s lock, unless the guard has been stopped: then an
 # `InterruptException` is thrown in the handler of the request writing under
 # it, which closes its stream before passing the failure on
-# (`_closing_on_failure`). Without a guard, `f()`.
+# (`_closing_on_failure`). Without a guard, `f()`. The lock is taken through
+# interrupts (`_lock_through_interrupts`): an interrupt signal that reached
+# the writing task as it released a lock taken with `@lock` would leave the
+# lock held, and a stop would await it without end. `f` therefore must not
+# switch tasks; an open, a write and its flush do not.
 _guarded(f, ::Nothing) = f()
 function _guarded(f, guard::_WriteGuard)
-    @lock guard.lock begin
+    return _lock_through_interrupts(guard.lock) do
         _stopped(guard) && throw(InterruptException())
         f()
     end
@@ -673,6 +695,15 @@ end
 # remote one.
 # `progress` is called with the length of `tmp` after each append.
 #
+# What the tasks share is read and changed under one lock, taken through
+# interrupts (`_lock_through_interrupts`) and held for a few statements. A
+# task that waits, the caller for the next chunk or a connection for the file
+# to catch up, looks again every `HANDOVER_POLL_S` and holds no lock
+# meanwhile (`_poll_under`). An interrupt taken by any of them, in a wait or
+# in the instant a lock is released, thus leaves the lock free for the
+# others: under a condition and `@lock` it could stay held, with the other
+# tasks waiting behind it.
+#
 # The connections run in the default pool. Julia throws an interrupt in the
 # task that last waited on its first thread, and connections there, with the
 # HTTP.jl tasks each of them makes, would take a Ctrl-C meant for a caller on
@@ -693,8 +724,8 @@ function _download_parallel!(
     rate = policy.max_download_rate / n
     starts = have:chunk_bytes:(total-1)
     window = 2n
-    # The shared state below changes only under `cond`'s lock.
-    cond = Threads.Condition()
+    # The shared state below is read and changed only under `state`.
+    state = ReentrantLock()
     fetched = Dict{Int,Vector{UInt8}}()
     next = Ref(1)                       # the next chunk to claim
     written = Ref(0)                    # chunks appended to `tmp`
@@ -703,19 +734,31 @@ function _download_parallel!(
     # flight still receives is refused. The flag is set and the guard's lock
     # not awaited: a connection writes to memory that the transfer drops.
     guard = _WriteGuard()
+    # The end of the transfer, recorded with its first failure.
+    function fail!(e)
+        _lock_through_interrupts(state) do
+            guard.stopped[] = true
+            failure[] === nothing && (failure[] = e)
+            return nothing
+        end
+        return nothing
+    end
     function connection(cpolicy::RestPolicy)
         try
             while true
-                k = 0
-                @lock cond begin
-                    (failure[] === nothing && next[] <= length(starts)) || break
-                    k = next[]
+                k = _lock_through_interrupts(state) do
+                    (failure[] === nothing && next[] <= length(starts)) || return 0
                     next[] += 1
-                    while k - written[] > window && failure[] === nothing
-                        wait(cond)
-                    end
-                    failure[] === nothing || break
-                end
+                    return next[] - 1
+                end::Int
+                k == 0 && break
+                # The chunk is claimed; its request waits until the file is
+                # within `window` chunks of it, or the transfer has failed.
+                proceed = _poll_under(state) do
+                    failure[] === nothing || return false
+                    return k - written[] > window ? nothing : true
+                end::Bool
+                proceed || break
                 a = starts[k]
                 chunk = _fetch_range(
                     url,
@@ -725,17 +768,10 @@ function _download_parallel!(
                     rate;
                     guard,
                 )
-                @lock cond begin
-                    fetched[k] = chunk
-                    notify(cond)
-                end
+                _lock_through_interrupts(() -> (fetched[k] = chunk; nothing), state)
             end
         catch e
-            _lock_through_interrupts(cond) do
-                guard.stopped[] = true
-                failure[] === nothing && (failure[] = e)
-                notify(cond)
-            end
+            fail!(e)
         end
         return nothing
     end
@@ -745,26 +781,17 @@ function _download_parallel!(
             Threads.@spawn connection(cpolicy)
         end
         for k in eachindex(starts)
-            chunk = @lock cond begin
-                while !haskey(fetched, k)
-                    failure[] === nothing || throw(failure[])
-                    wait(cond)
-                end
-                pop!(fetched, k)
-            end
+            chunk = _poll_under(state) do
+                haskey(fetched, k) && return pop!(fetched, k)
+                failure[] === nothing || throw(failure[])
+                return nothing
+            end::Vector{UInt8}
             _open_guarded(f -> _write_through(f, chunk), tmp, "a", nothing)
-            @lock cond begin
-                written[] = k
-                notify(cond)
-            end
+            _lock_through_interrupts(() -> (written[] = k; nothing), state)
             progress(starts[k] + length(chunk))
         end
     catch e
-        _lock_through_interrupts(cond) do
-            guard.stopped[] = true
-            failure[] === nothing && (failure[] = e)
-            notify(cond)
-        end
+        fail!(e)
         rethrow()
     end
     return nothing
@@ -916,7 +943,7 @@ function _paced_copy!(
         data = readavailable(http)
         n +=
             guard === nothing ? write(io, data) :
-            _guarded(() -> _write_through(io, data), guard)
+            _guarded(() -> _write_through(io, data), guard)::Int
         if isfinite(rate)
             ahead = n / rate - (time() - t0)
             ahead > 0 && _pause(ahead, guard)
