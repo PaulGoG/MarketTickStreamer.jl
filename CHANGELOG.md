@@ -6,6 +6,26 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- An interrupt signal taken by a task of a vendor download in the instant it
+  released one of the download's locks left that lock held, and whatever
+  needed the lock afterwards waited for it without end: a stop of the
+  download until SIGTERM, as the 2.4.2 notes say of the lock of the writes.
+  The lock of a transfer on several connections, taken as a chunk is claimed
+  or handed over, was exposed in the same way. Julia delivers the signal to
+  the task running on its first thread: the task that writes a block and a
+  connection run there only without an interactive thread (`--threads=1`,
+  `--threads=N,0`), the caller of a transfer on several connections in a
+  script whatever the threads. The instant is a few instructions per block or
+  per chunk. It was produced on the locks alone, not in a download: of 1000
+  signals sent to a task that did nothing but pass through the lock of the
+  writes, 316 left it held without an interactive thread and 260 with one;
+  none of 1000 did while the task wrote blocks of 16 kB under it. Both locks
+  are now taken and released with the signal held back until the release. A
+  transfer on several connections no longer waits on a condition, whose lock
+  a waiting task cannot release that way: a task that waits for a chunk, or
+  for the file to catch up with it, looks again every hundredth of a second.
+
 ## [2.4.2] - 2026-12-08
 
 Corrections to vendor downloads: what a stop leaves running, and three faults
