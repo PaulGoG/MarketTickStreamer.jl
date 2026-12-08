@@ -251,7 +251,9 @@ is deleted. A download whose write the disk cannot take stops with a
 `ResourceError`; on a local filesystem `<file>.partial` is then a prefix of
 the remote file. A network filesystem may report a full disk only when the
 file is closed: the error is the same, but what the partial file then holds
-was not measured, and an ITCH file resumed from it has only its size checked.
+was not measured, and a file resumed from it has only its size checked when it
+is an ITCH file or an IEX file whose host announces no checksum. Delete the
+partial file after this error on such a filesystem.
 The checksum proves the file is the one the venue published; whether that file
 holds the whole day shows in its trade ids, which are consecutive per symbol
 within a day and across days. A bulk backfill counts the rows that break the

@@ -158,7 +158,8 @@ if Ctrl-C had not been pressed. Taken while the body of a download arrives, it
 ends the download at once. With the requests in the default pool,
 Ctrl-C reaches a capture's start, a backfill or a fetch at once, and the
 request it leaves behind ends on its own: that of a download as told next, any
-other when HTTP.jl's timeout fires and closes the connection. A stopped
+other with its response, or when HTTP.jl's timeout fires and closes the
+connection. A stopped
 download begins no further try, and an attempt
 or a connection waiting out a retry's backoff ends within about a tenth of a
 second. Its request in flight writes nothing more to the partial file and
