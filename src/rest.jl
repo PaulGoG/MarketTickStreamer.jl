@@ -386,29 +386,38 @@ function _open_checked(path::AbstractString, mode::AbstractString, opener = open
     end
 end
 
-# `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
-# A close that reports a full disk throws `ResourceError`, as the open and a
-# write do: a network filesystem may report one only there. When `f` has
-# failed, its failure is the one passed on, whatever the close then meets, an
-# interrupt excepted. `opener` is passed on to `_open_checked`.
-function _open_guarded(f, path::AbstractString, mode::AbstractString, guard, opener = open)
-    io = _guarded(() -> _open_checked(path, mode, opener), guard)
-    value = try
-        f(io)
-    catch
-        try
-            close(io)
-        catch e
-            e isa InterruptException && rethrow()
-        end
-        rethrow()
-    end
+# `close(io)` for the file at `path`, a failure that means a full disk thrown as
+# `ResourceError`.
+function _close_checked(io, path::AbstractString)
     try
         close(io)
     catch e
         _disk_full(e) || rethrow()
         throw(ResourceError(:disk, "cannot close $path: $(Libc.strerror(e.errnum))"))
     end
+    return nothing
+end
+
+# `f(io)` on `path` opened in `mode` under `guard`, the file closed afterwards.
+# A close that reports a full disk throws `ResourceError`, as the open and a
+# write do: a network filesystem may report one only there. It does so also
+# when `f` has failed, since a failure of the transport would be retried onto
+# bytes the close has just reported as not stored. Any other failure of the
+# close after a failure of `f` is dropped, an interrupt excepted, and the
+# failure of `f` passed on. `opener` is passed on to `_open_checked`.
+function _open_guarded(f, path::AbstractString, mode::AbstractString, guard, opener = open)
+    io = _guarded(() -> _open_checked(path, mode, opener), guard)
+    value = try
+        f(io)
+    catch
+        try
+            _close_checked(io, path)
+        catch e
+            (e isa InterruptException || e isa ResourceError) && rethrow()
+        end
+        rethrow()
+    end
+    _close_checked(io, path)
     return value
 end
 
