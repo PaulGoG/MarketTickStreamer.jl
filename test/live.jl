@@ -1421,9 +1421,6 @@ end
             @test countlines(sink.path) == 1
             close(session.channel)
         end
-        # Without an interactive thread the interrupt can end the sink task.
-        @test_logs (:warn, r"interactive thread") MarketTickStreamer._warn_shared_thread(0)
-        @test_logs MarketTickStreamer._warn_shared_thread(1)
     finally
         Base.delete_method(
             which(

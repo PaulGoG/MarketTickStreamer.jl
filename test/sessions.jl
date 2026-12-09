@@ -929,3 +929,137 @@ end
         @test !MarketTickStreamer._processed_exists(cfg, "ethusdt", day)
     end
 end
+
+@testset "start-up warning without an interactive thread: the cases" begin
+    warn = MarketTickStreamer._warn_shared_thread
+    sink = "an interrupt can end the sink task and lose the prints it has not written"
+    page = "an interrupt taken while a page arrives can be lost"
+    @test MarketTickStreamer.SINK_AT_RISK == sink
+    @test MarketTickStreamer.PAGE_AT_RISK == page
+    # Without an interactive thread and with one default thread, the message
+    # names the risk; with more default threads the process itself is at risk.
+    cases = (
+        (
+            sink,
+            "no interactive thread: an interrupt can end the sink task and lose the " *
+            "prints it has not written; start Julia without --threads=1 or --threads=N,0",
+            "no interactive thread: an interrupt can end the sink task and lose the " *
+            "prints it has not written, and with more than one thread it can end the " *
+            "Julia process; start Julia without --threads=1 or --threads=N,0",
+        ),
+        (
+            page,
+            "no interactive thread: an interrupt taken while a page arrives can be " *
+            "lost; start Julia without --threads=1 or --threads=N,0",
+            "no interactive thread: an interrupt taken while a page arrives can be " *
+            "lost, and with more than one thread it can end the Julia process; start " *
+            "Julia without --threads=1 or --threads=N,0",
+        ),
+    )
+    for (risk, single, shared) in cases
+        @test_logs (:warn, single) warn(risk; interactive = 0, default = 1)
+        @test_logs (:warn, shared) warn(risk; interactive = 0, default = 2)
+        @test_logs (:warn, shared) warn(risk; interactive = 0, default = 8)
+        @test_logs warn(risk; interactive = 1, default = 1)
+        @test_logs warn(risk; interactive = 1, default = 4)
+        @test_logs warn(risk; interactive = 2, default = 4)
+    end
+    # With no risk of its own, one default thread is silent.
+    process_only =
+        "no interactive thread: with more than one thread an interrupt can end the " *
+        "Julia process; start Julia without --threads=N,0"
+    @test_logs warn(nothing; interactive = 0, default = 1)
+    @test_logs warn(nothing; interactive = 1, default = 2)
+    @test_logs (:warn, process_only) warn(nothing; interactive = 0, default = 2)
+    @test_logs (:warn, process_only) warn(nothing; interactive = 0, default = 8)
+    # The return value is `nothing` whether a record is logged or not.
+    @test warn(nothing; interactive = 0, default = 1) === nothing
+    @test (@test_logs (:warn,) match_mode = :any warn(
+        "x";
+        interactive = 0,
+        default = 1,
+    )) === nothing
+    # The risk is a required positional argument.
+    @test_throws MethodError warn()
+    @test_throws MethodError warn(0)
+end
+
+@testset "start-up warning without an interactive thread: real thread layouts" begin
+    child = joinpath(@__DIR__, "thread_layout_child.jl")
+    process_only =
+        "no interactive thread: with more than one thread an interrupt can end the " *
+        "Julia process; start Julia without --threads=N,0"
+    page_shared =
+        "no interactive thread: an interrupt taken while a page arrives can be lost, " *
+        "and with more than one thread it can end the Julia process; start Julia " *
+        "without --threads=1 or --threads=N,0"
+    page_single =
+        "no interactive thread: an interrupt taken while a page arrives can be lost; " *
+        "start Julia without --threads=1 or --threads=N,0"
+    mktempdir() do root
+        rest_port = freeport(9871)
+        closed_port = freeport(rest_port + 1)        # nothing listens on it
+        server = start_mock_binance_rest(rest_port; trades_per_day = 7)
+        try
+            procs = Dict{String,Any}()
+            paths = Dict{String,Any}()
+            for layout in ("2,0", "1")
+                dir = joinpath(root, "layout_" * replace(layout, "," => "_"))
+                mkpath(dir)
+                config_path = mock_binance_config_toml(
+                    dir;
+                    ws_port = 9999,
+                    rest_port = rest_port,
+                    start_date = string(MOCK_BINANCE_EPOCH),
+                    end_date = string(MOCK_BINANCE_EPOCH),
+                )
+                # The same day from the vendor's dump: a bulk backfill is a
+                # download and has no page to lose.
+                bulk_dir = joinpath(dir, "bulk")
+                mkpath(bulk_dir)
+                bulk_config_path = mock_binance_config_toml(
+                    bulk_dir;
+                    ws_port = 9999,
+                    rest_port = rest_port,
+                    source = "bulk",
+                    backfill_feed = "trade",
+                    start_date = string(MOCK_BINANCE_EPOCH),
+                    end_date = string(MOCK_BINANCE_EPOCH),
+                )
+                out_path = joinpath(dir, "child.out")
+                err_path = joinpath(dir, "child.err")
+                cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$layout
+                       --project=$(Base.active_project()) $child $config_path $dir
+                       $closed_port $bulk_config_path`
+                procs[layout] =
+                    run(pipeline(cmd; stdout = out_path, stderr = err_path); wait = false)
+                paths[layout] = (out_path, err_path)
+            end
+            for layout in ("2,0", "1")
+                p = procs[layout]
+                ended = timedwait(() -> process_exited(p), 300.0) === :ok
+                ended || kill(p, Base.SIGKILL)
+                @test ended
+                @test success(p)
+                out = read(paths[layout][1], String)
+                err = read(paths[layout][2], String)
+                text = out * err
+                @test count("FETCH threw", out) == 2
+                @test occursin("BACKFILL 1", out)
+                @test occursin("BULK 1", out)
+                if layout == "2,0"
+                    # the two fetchers and the bulk backfill; the REST backfill
+                    @test count(process_only, text) == 3
+                    @test count(page_shared, text) == 1
+                    @test count("no interactive thread", text) == 4
+                else
+                    # the REST backfill alone
+                    @test count(page_single, text) == 1
+                    @test count("no interactive thread", text) == 1
+                end
+            end
+        finally
+            close(server)
+        end
+    end
+end
