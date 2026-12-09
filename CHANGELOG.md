@@ -6,6 +6,15 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Changed
+- A backfill and the day-file fetchers (`fetch_itch50`, `fetch_iex_hist`)
+  started without an interactive thread warn at their start, as a capture
+  does. A backfill over REST warns that an interrupt taken while a page
+  arrives can be lost. With `--threads=N,0` and N ≥ 2 each of them, a capture
+  included, warns that an interrupt can end the Julia process. A bulk backfill
+  and the fetchers have nothing else to warn of and say nothing under
+  `--threads=1`, where a download ends with the interrupt.
+
 ### Fixed
 - An interrupt signal taken by a task of a vendor download in the instant it
   released one of the download's locks left that lock held, and whatever
@@ -25,6 +34,13 @@ Notable changes to MarketTickStreamer.jl. The format follows
   transfer on several connections no longer waits on a condition, whose lock
   a waiting task cannot release that way: a task that waits for a chunk, or
   for the file to catch up with it, looks again every hundredth of a second.
+- The architecture and deployment pages treated `--threads=1` and
+  `--threads=N,0` as one case. With N ≥ 2 and no interactive thread, Ctrl-C
+  can end the Julia process, whatever the package does
+  ([JuliaLang/julia#56462](https://github.com/JuliaLang/julia/issues/56462)).
+  A download on several connections under `--threads=2,0` was ended that way
+  in 2 of 110 runs with 2.4.2. The pages now describe the case and advise
+  against the layout.
 
 ## [2.4.2] - 2026-12-08
 

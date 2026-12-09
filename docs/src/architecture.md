@@ -196,7 +196,29 @@ and where the interrupt lands decides what it does:
   on, and ten minutes after the last refresh another starter can break the
   lock.
 
-A capture started without an interactive thread warns of this at the start.
+With `--threads=N,0` and N ≥ 2, Ctrl-C can also end the Julia process. It
+stops with `fatal: error thrown and no exception handler available`, raised in
+a task that is finishing, where nothing can catch it, and carrying the
+interrupt itself or "attempt to switch to exited task"
+([JuliaLang/julia#56462](https://github.com/JuliaLang/julia/issues/56462)).
+Nothing of the call runs to its end then: a capture loses what its sink and
+channel held and leaves the sidecar `running`, which the next session
+reconciles as `aborted`, and a download leaves its partial file as far as it
+was written. How often it happens depends on how much the tasks wake each
+other. Programs of a few lines that do little else were ended by one
+interrupt in 10 to 20 of 20 trials on Julia 1.13.4 and 1.14.0-beta2 with two
+to eight threads and on 1.12.7 with eight, none of them interactive (with two
+threads on 1.12.7, in 1 of 40), and in no trial with an interactive thread or
+under `--threads=1`. A download on several connections
+under `--threads=2,0` was ended in 2 of 110 runs with version 2.4.2 and in
+none of 122 with 2.4.3, which does not show the case to be gone. Do not start
+a capture, a backfill or a fetch with `--threads=N,0`.
+
+A capture or a backfill over REST started without an interactive thread warns
+at its start of what applies to it. A bulk backfill and the day-file fetchers
+(`fetch_itch50`, `fetch_iex_hist`) warn under `--threads=N,0` and not under
+`--threads=1`, where a download ends with the interrupt and only a short
+lookup before it can lose one.
 
 ## 5. Failure handling
 
