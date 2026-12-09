@@ -837,7 +837,7 @@ function _run_stream(
     provider::AbstractProvider,
     stop::Threads.Atomic{Bool},
 )
-    _warn_shared_thread()
+    _warn_shared_thread(SINK_AT_RISK)
     delay = feed_delay_ns(provider)
     delay > 0 &&
         @info "delayed feed; market-hours guards shifted" delay_s = delay ÷ NS_PER_SEC
@@ -982,14 +982,12 @@ _capture_result(::Nothing) = (; ticks = 0, raw_files = String[], status = "inter
 _capture_result(final::SessionSummary) =
     (; ticks = final.ticks, raw_files = final.raw_files, status = final.status)
 
-# Julia throws an interrupt in the task its first thread is running. With an
-# interactive thread that is the task running the session, which shuts the
-# capture down. Without one the session's tasks share the thread, and the
-# interrupt can end the sink task instead, with the batch it was holding.
-_warn_shared_thread(interactive::Integer = Threads.nthreads(:interactive)) =
-    interactive == 0 &&
-    @warn "no interactive thread: an interrupt can end the sink task and lose the " *
-          "prints it has not written; start Julia without --threads=1 or --threads=N,0"
+# What an interrupt costs a call whose tasks share the first thread with it
+# (`_warn_shared_thread`). A capture: taken by the sink task, it ends that
+# task with the batch it was holding. A backfill over REST: taken by the task
+# reading a page, it is lost, and the request is retried as after a timeout.
+const SINK_AT_RISK = "an interrupt can end the sink task and lose the prints it has not written"
+const PAGE_AT_RISK = "an interrupt taken while a page arrives can be lost"
 
 const SINK_INTERRUPTED = "interrupt in the sink task; prints it had not written are lost"
 const SINK_FAILED = "sink failed during the capture"
@@ -1127,6 +1125,8 @@ _run_backfill(cfg::Config, sid::AbstractString, ::Nothing) =
     _run_backfill(cfg, sid, _provider_from_config(cfg))
 
 function _run_backfill(cfg::Config, sid::AbstractString, provider::AbstractProvider)
+    # A bulk day is a vendor download; a REST day is read page by page.
+    _warn_shared_thread(cfg.backfill_source === :bulk ? nothing : PAGE_AT_RISK)
     processed = String[]
     return _with_session(
         cfg,

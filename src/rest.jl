@@ -175,6 +175,36 @@ _is_stopped(stopped) = stopped()::Bool
 _backoff(delay::Real, ::Nothing) = sleep(delay)
 _backoff(delay::Real, stopped) = (timedwait(stopped, delay; pollint = STOP_POLL_S); nothing)
 
+# What a call without an interactive thread says at its start. Julia throws an
+# interrupt in the task its first thread is running or, while that thread is
+# idle, in the task that last waited on it. With an interactive thread that is
+# the caller alone. Without one the call's tasks share the thread with it and
+# the interrupt can land in any of them: `risk` says what that costs. It is
+# `nothing` for a vendor download: the transfer ends with the interrupt
+# wherever it lands, and only the short lookup before it could lose one. With
+# a second thread in the pool the interrupt can also end the process, with a
+# fatal error raised in a task that is finishing, where nothing catches it
+# (JuliaLang/julia#56462).
+function _warn_shared_thread(
+    risk::Union{Nothing,AbstractString};
+    interactive::Integer = Threads.nthreads(:interactive),
+    default::Integer = Threads.nthreads(:default),
+)
+    interactive == 0 || return nothing
+    if risk === nothing
+        default > 1 &&
+            @warn "no interactive thread: with more than one thread an interrupt can end " *
+                  "the Julia process; start Julia without --threads=N,0"
+    else
+        process =
+            default > 1 ? ", and with more than one thread it can end the Julia process" :
+            ""
+        @warn "no interactive thread: $risk$process; " *
+              "start Julia without --threads=1 or --threads=N,0"
+    end
+    return nothing
+end
+
 # `f()` in a task of the default pool, its value returned and its failure thrown
 # as raised. HTTP.jl runs a request in tasks of the pool of the task that sends
 # it; from the main task they would wait on the first thread, where Julia throws

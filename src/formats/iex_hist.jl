@@ -517,6 +517,7 @@ function fetch_iex_hist(
     api_base::AbstractString = IEX_HIST_API,
     policy::RestPolicy = RestPolicy(),
 )
+    _warn_shared_thread(nothing)
     entries = iex_hist_index(date; api_base, policy)
     entries === nothing && return nothing
     want = uppercase(String(feed))

@@ -442,6 +442,7 @@ function fetch_itch50(
     dir::AbstractString;
     policy::RestPolicy = RestPolicy(),
 )
+    _warn_shared_thread(nothing)
     target = joinpath(dir, "itch50")
     mkpath(target)
     path = joinpath(target, HTTP.unescapeuri(basename(String(url))))
