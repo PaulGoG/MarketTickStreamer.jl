@@ -180,11 +180,10 @@ _backoff(delay::Real, stopped) = (timedwait(stopped, delay; pollint = STOP_POLL_
 # idle, in the task that last waited on it. With an interactive thread that is
 # the caller alone. Without one the call's tasks share the thread with it and
 # the interrupt can land in any of them: `risk` says what that costs. It is
-# `nothing` for a vendor download: the transfer ends with the interrupt
-# wherever it lands, and only the short lookup before it could lose one. With
-# a second thread in the pool the interrupt can also end the process, with a
-# fatal error raised in a task that is finishing, where nothing catches it
-# (JuliaLang/julia#56462).
+# `nothing` for a vendor download, whose transfer ends with the interrupt
+# wherever it lands. With a second thread in the pool the interrupt can also
+# end the process, with a fatal error raised in a task that is finishing,
+# where nothing catches it (JuliaLang/julia#56462).
 function _warn_shared_thread(
     risk::Union{Nothing,AbstractString};
     interactive::Integer = Threads.nthreads(:interactive),
@@ -192,16 +191,17 @@ function _warn_shared_thread(
 )
     interactive == 0 || return nothing
     if risk === nothing
-        default > 1 &&
-            @warn "no interactive thread: with more than one thread an interrupt can end " *
-                  "the Julia process; start Julia without --threads=N,0"
+        default > 1 || return nothing
+        what = "with more than one thread an interrupt can end the Julia process"
+    elseif default > 1
+        what = "$risk, and with more than one thread it can end the Julia process"
     else
-        process =
-            default > 1 ? ", and with more than one thread it can end the Julia process" :
-            ""
-        @warn "no interactive thread: $risk$process; " *
-              "start Julia without --threads=1 or --threads=N,0"
+        what = String(risk)
     end
+    # The layout can come from the option or from JULIA_NUM_THREADS: the advice
+    # names what to ask for.
+    @warn "no interactive thread: $what; start Julia with an interactive thread " *
+          "(--threads=auto or --threads=N,1)"
     return nothing
 end
 

@@ -984,10 +984,11 @@ _capture_result(final::SessionSummary) =
 
 # What an interrupt costs a call whose tasks share the first thread with it
 # (`_warn_shared_thread`). A capture: taken by the sink task, it ends that
-# task with the batch it was holding. A backfill over REST: taken by the task
-# reading a page, it is lost, and the request is retried as after a timeout.
+# task with the batch it was holding. A backfill over REST: taken by a task of
+# a page's request, it can be lost, the request then retried as after a
+# timeout.
 const SINK_AT_RISK = "an interrupt can end the sink task and lose the prints it has not written"
-const PAGE_AT_RISK = "an interrupt taken while a page arrives can be lost"
+const PAGE_AT_RISK = "an interrupt taken while a page is requested can be lost"
 
 const SINK_INTERRUPTED = "interrupt in the sink task; prints it had not written are lost"
 const SINK_FAILED = "sink failed during the capture"
