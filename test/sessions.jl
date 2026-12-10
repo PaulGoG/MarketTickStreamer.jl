@@ -933,7 +933,7 @@ end
 @testset "start-up warning without an interactive thread: the cases" begin
     warn = MarketTickStreamer._warn_shared_thread
     sink = "an interrupt can end the sink task and lose the prints it has not written"
-    page = "an interrupt taken while a page arrives can be lost"
+    page = "an interrupt taken while a page is requested can be lost"
     @test MarketTickStreamer.SINK_AT_RISK == sink
     @test MarketTickStreamer.PAGE_AT_RISK == page
     # Without an interactive thread and with one default thread, the message
@@ -942,18 +942,21 @@ end
         (
             sink,
             "no interactive thread: an interrupt can end the sink task and lose the " *
-            "prints it has not written; start Julia without --threads=1 or --threads=N,0",
+            "prints it has not written; start Julia with an interactive thread " *
+            "(--threads=auto or --threads=N,1)",
             "no interactive thread: an interrupt can end the sink task and lose the " *
             "prints it has not written, and with more than one thread it can end the " *
-            "Julia process; start Julia without --threads=1 or --threads=N,0",
+            "Julia process; start Julia with an interactive thread " *
+            "(--threads=auto or --threads=N,1)",
         ),
         (
             page,
-            "no interactive thread: an interrupt taken while a page arrives can be " *
-            "lost; start Julia without --threads=1 or --threads=N,0",
-            "no interactive thread: an interrupt taken while a page arrives can be " *
-            "lost, and with more than one thread it can end the Julia process; start " *
-            "Julia without --threads=1 or --threads=N,0",
+            "no interactive thread: an interrupt taken while a page is requested can " *
+            "be lost; start Julia with an interactive thread " *
+            "(--threads=auto or --threads=N,1)",
+            "no interactive thread: an interrupt taken while a page is requested can " *
+            "be lost, and with more than one thread it can end the Julia process; " *
+            "start Julia with an interactive thread (--threads=auto or --threads=N,1)",
         ),
     )
     for (risk, single, shared) in cases
@@ -967,7 +970,8 @@ end
     # With no risk of its own, one default thread is silent.
     process_only =
         "no interactive thread: with more than one thread an interrupt can end the " *
-        "Julia process; start Julia without --threads=N,0"
+        "Julia process; start Julia with an interactive thread " *
+        "(--threads=auto or --threads=N,1)"
     @test_logs warn(nothing; interactive = 0, default = 1)
     @test_logs warn(nothing; interactive = 1, default = 2)
     @test_logs (:warn, process_only) warn(nothing; interactive = 0, default = 2)
@@ -988,14 +992,30 @@ end
     child = joinpath(@__DIR__, "thread_layout_child.jl")
     process_only =
         "no interactive thread: with more than one thread an interrupt can end the " *
-        "Julia process; start Julia without --threads=N,0"
+        "Julia process; start Julia with an interactive thread " *
+        "(--threads=auto or --threads=N,1)"
     page_shared =
-        "no interactive thread: an interrupt taken while a page arrives can be lost, " *
-        "and with more than one thread it can end the Julia process; start Julia " *
-        "without --threads=1 or --threads=N,0"
+        "no interactive thread: an interrupt taken while a page is requested can be " *
+        "lost, and with more than one thread it can end the Julia process; start " *
+        "Julia with an interactive thread (--threads=auto or --threads=N,1)"
     page_single =
-        "no interactive thread: an interrupt taken while a page arrives can be lost; " *
-        "start Julia without --threads=1 or --threads=N,0"
+        "no interactive thread: an interrupt taken while a page is requested can be " *
+        "lost; start Julia with an interactive thread (--threads=auto or --threads=N,1)"
+    # What each call of the child is to say, by the marker it writes before it.
+    expected = Dict(
+        "2,0" => (
+            "itch" => process_only,
+            "iex" => process_only,
+            "rest" => page_shared,
+            "bulk" => process_only,
+        ),
+        "1" => (
+            "itch" => nothing,
+            "iex" => nothing,
+            "rest" => page_single,
+            "bulk" => nothing,
+        ),
+    )
     mktempdir() do root
         rest_port = freeport(9871)
         closed_port = freeport(rest_port + 1)        # nothing listens on it
@@ -1043,20 +1063,26 @@ end
                 @test success(p)
                 out = read(paths[layout][1], String)
                 err = read(paths[layout][2], String)
-                text = out * err
                 @test count("FETCH threw", out) == 2
                 @test occursin("BACKFILL 1", out)
                 @test occursin("BULK 1", out)
-                if layout == "2,0"
-                    # the two fetchers and the bulk backfill; the REST backfill
-                    @test count(process_only, text) == 3
-                    @test count(page_shared, text) == 1
-                    @test count("no interactive thread", text) == 4
-                else
-                    # the REST backfill alone
-                    @test count(page_single, text) == 1
-                    @test count("no interactive thread", text) == 1
+                @test !occursin("no interactive thread", out)
+                # Each record belongs to the call that issued it: the counts
+                # alone do not tell a REST backfill from a bulk one.
+                for (name, message) in expected[layout]
+                    said = match(Regex("^PHASE $name\\n(.*?)(?=^PHASE |\\z)", "ms"), err)
+                    @test said !== nothing
+                    said === nothing && continue
+                    n = count("no interactive thread", said[1])
+                    if message === nothing
+                        @test n == 0
+                    else
+                        @test n == 1 && occursin(message, said[1])
+                    end
                 end
+                # None outside the calls, before the first marker included.
+                @test count("no interactive thread", err) ==
+                      count(!isnothing ∘ last, expected[layout])
             end
         finally
             close(server)
