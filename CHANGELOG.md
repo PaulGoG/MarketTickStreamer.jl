@@ -17,9 +17,10 @@ Notable changes to MarketTickStreamer.jl. The format follows
   `--threads=2,0`, Julia 1.13.5; told in the manual since 2.4.4). The caller
   of a download, of a request and of the pauses of a backfill now waits anew
   every few milliseconds, 11 ms at the longest and 0.1 s in a pause, so that
-  it is again the task that last waited. Under the same conditions the first Ctrl-C ended the call in
-  8 of 8 trials under `--threads=1` and in 6 of 6 under `--threads=2,0`, and
-  the timer was still running afterwards. An interrupt that arrives in the
+  it is again the task that last waited. Under the same conditions the first
+  Ctrl-C ended the call in 8 of 8 trials under `--threads=1` and in 6 of 6
+  under `--threads=2,0`, in each of two batches, and the timer was still
+  running afterwards. An interrupt that arrives in the
   instant after a refresh, before the caller has waited again, still goes to
   the timer; a capture waits as before. The same wait cures a second case:
   under `--threads=2,0` a request whose answer had not begun lost the
