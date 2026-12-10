@@ -724,6 +724,331 @@ end
     end
 end
 
+@testset "checked writes: every byte reaches the stream or the write throws" begin
+    writer = MarketTickStreamer._CheckedWriter
+    bytes(n, k = 7) = UInt8[(k * i) % 251 for i in 1:n]
+    # Writes below the block collect; a block is handed over once it is full,
+    # and a write of a block or more goes out as it is, after what was pending.
+    s = ShortStream()
+    w = writer(s, "mem"; block = 100)
+    parts = [
+        bytes(1),
+        bytes(30, 3),
+        bytes(69, 5),
+        bytes(99, 11),
+        bytes(100, 13),
+        bytes(250, 17),
+    ]
+    handed = Int[]
+    for p in parts
+        @test write(w, p) == length(p)
+        push!(handed, length(s.taken))
+    end
+    @test handed == [0, 0, 100, 100, 299, 549]
+    @test write(w, 0x41) == 1
+    @test print(w, "tail") === nothing
+    @test length(s.taken) == 549
+    @test flush(w) === nothing
+    @test s.taken == vcat(parts..., [0x41], codeunits("tail"))
+    # every hand-over is flushed, so the stream holds nothing of its own
+    @test s.flushes == 5
+    @test flush(w) === nothing && s.flushes == 5          # nothing pending: no hand-over
+    @test isopen(w)
+    @test close(w) === nothing
+    @test !isopen(w) && !s.open
+    @test close(w) === nothing                             # a second close does nothing
+    # A stream that takes 150 bytes: the block that does not fit throws, with
+    # the resource the writer was given, and the stream holds what fit.
+    for resource in (:disk, :scratch)
+        s = ShortStream(150)
+        w = writer(s, "mem"; block = 100, resource)
+        write(w, bytes(100))
+        err = try
+            write(w, bytes(100, 3))
+            nothing
+        catch e
+            e
+        end
+        @test err isa ResourceError && err.resource === resource
+        @test s.taken == vcat(bytes(100), bytes(100, 3)[1:50])
+        # what failed is no longer pending: the close has nothing to hand over
+        @test close(w) === nothing
+        @test !s.open
+    end
+    # A default writer names the disk.
+    w = writer(ShortStream(0), "mem")
+    @test w.block == MarketTickStreamer.CHECKED_BLOCK_BYTES == 1 << 16
+    write(w, bytes(10))
+    @test_throws ResourceError flush(w)
+    # The close hands over what is pending; when the stream cannot take it, the
+    # stream is closed all the same and the failure thrown.
+    s = ShortStream()
+    w = writer(s, "mem"; block = 100)
+    write(w, bytes(10))
+    @test isempty(s.taken)
+    close(w)
+    @test s.taken == bytes(10) && !s.open
+    s = ShortStream(5)
+    w = writer(s, "mem"; block = 100)
+    write(w, bytes(10))
+    @test_throws ResourceError close(w)
+    @test !s.open && !isopen(w)
+    # A close that itself reports a full disk, as a network filesystem can:
+    # thrown with the writer's resource; any other failure of the close as raised.
+    s = ShortStream(; close_errno = Libc.ENOSPC)
+    w = writer(s, "mem"; block = 100, resource = :scratch)
+    write(w, bytes(10))
+    err = try
+        close(w)
+        nothing
+    catch e
+        e
+    end
+    @test err isa ResourceError && err.resource === :scratch
+    @test s.taken == bytes(10)
+    @test_throws SystemError close(writer(ShortStream(; close_errno = Libc.EIO), "mem"))
+    @test_throws ArgumentError writer(ShortStream(), "mem"; block = 0)
+
+    checked_open = MarketTickStreamer._checked_open
+    mktempdir() do dir
+        # The value of the body is returned and what it wrote is in the file,
+        # below the block and above it, in "w" and in "a".
+        p = joinpath(dir, "f.bin")
+        @test checked_open(io -> (write(io, bytes(10)); :done), p) === :done
+        @test read(p) == bytes(10)
+        checked_open(io -> write(io, bytes(200_000, 3)), p, "a")
+        @test read(p) == vcat(bytes(10), bytes(200_000, 3))
+        checked_open(io -> print(io, "new"), p)
+        @test read(p, String) == "new"
+        # A body that fails: its failure is thrown as raised, and what it had
+        # written below a block is not in the file.
+        q = joinpath(dir, "g.bin")
+        @test_throws ErrorException checked_open(q) do io
+            write(io, bytes(10))
+            error("writer died")
+        end
+        @test isfile(q) && filesize(q) == 0
+        if ispath("/dev/full")
+            # ENOSPC: a small write fails at its flush, a large one comes back
+            # short; both throw.
+            full = joinpath(dir, "full")
+            symlink("/dev/full", full)
+            for n in (10, 200_000)
+                err = try
+                    checked_open(io -> write(io, bytes(n)), full)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+            end
+        end
+    end
+end
+
+@testset "a day file is written whole or not at all" begin
+    table(trades) = trades_table(sort(trades; by = t -> t.time_ns))
+    day = [sample_trade(i) for i in 1:20_000]
+    mktempdir() do dir
+        # The bytes are those the two libraries write to a path themselves.
+        for (format, compression) in
+            ((:csv, :none), (:arrow, :none), (:arrow, :zstd), (:arrow, :lz4))
+            ours = joinpath(dir, "ours-$compression.$format")
+            MarketTickStreamer._write_day(ours, table(day), format, compression)
+            theirs = joinpath(dir, "theirs-$compression.$format")
+            if format === :csv
+                CSV.write(theirs, table(day))
+            else
+                encoded = table(day)
+                for c in MarketTickStreamer.DICTIONARY_COLUMNS
+                    encoded[!, c] = MarketTickStreamer.Arrow.DictEncode(encoded[!, c])
+                end
+                MarketTickStreamer.Arrow.write(
+                    theirs,
+                    encoded;
+                    compress = compression === :none ? nothing : compression,
+                )
+            end
+            @test read(ours) == read(theirs)
+        end
+    end
+    if FILE_SIZE_LIMIT_AVAILABLE
+        quiet(f) = Base.CoreLogging.with_logger(f, Base.CoreLogging.NullLogger())
+        for format in (:csv, :arrow)
+            mktempdir() do dir
+                raw_dir = joinpath(dir, "raw")
+                sink = open_raw_sink(raw_dir, "s")
+                write_batch!(sink, day)
+                close_sink!(sink)
+                out = joinpath(dir, "processed")
+                sym_dir = joinpath(out, "AAPL")
+                # No room for the day's file, which is the first of its day: the
+                # compaction throws and leaves neither a file nor a temporary.
+                err = try
+                    with_file_size_limit(100_000) do _
+                        quiet(() -> compact_raw([sink.path], out; format))
+                    end
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test isempty(readdir(sym_dir))
+                # With room it is written whole.
+                files = quiet(() -> compact_raw([sink.path], out; format))
+                whole = read(only(files))
+                @test length(read_processed(files)) == length(day)
+                # The day compacted again with one print more and no room: the
+                # day keeps the file it had, and no backup is made of it.
+                more = open_raw_sink(raw_dir, "t")
+                write_batch!(more, [sample_trade(20_001)])
+                close_sink!(more)
+                err = try
+                    with_file_size_limit(100_000) do _
+                        quiet(() -> compact_raw([sink.path, more.path], out; format))
+                    end
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test readdir(sym_dir) == [basename(only(files))]
+                @test read(only(files)) == whole
+            end
+        end
+    else
+        @test_skip "day files under a file-size limit: Linux only"
+    end
+end
+
+@testset "the raw sink, the spill files, the sidecar and the marker on a file that cannot grow" begin
+    quiet(f) = Base.CoreLogging.with_logger(f, Base.CoreLogging.NullLogger())
+    batch = [sample_trade(i) for i in 1:5000]
+    line_bytes = sum(sizeof(MarketTickStreamer.trade_to_json(t)) + 1 for t in batch)
+    @test line_bytes > 500_000
+    if FILE_SIZE_LIMIT_AVAILABLE
+        # The part can hold 100 000 bytes of a batch five times that: the write
+        # throws, the part holds the prints that fit and one cut line.
+        mktempdir() do dir
+            sink = open_raw_sink(dir, "s")
+            err = try
+                with_file_size_limit(_ -> write_batch!(sink, batch), 100_000)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && err.resource === :disk
+            close_sink!(sink)
+            @test filesize(sink.path) == 100_000
+            kept = quiet(() -> read_raw(sink.path))
+            @test 0 < length(kept) < length(batch) && kept == batch[1:length(kept)]
+        end
+        # Room that returns while the batch is written does not make it whole:
+        # the block that did not fit has thrown before the sink reads the print
+        # at which the limit is raised. (Written to the stream directly, the
+        # batch was counted as written and the part had a hole.)
+        mktempdir() do dir
+            sink = open_raw_sink(dir, "s")
+            raised = Ref(false)
+            err = try
+                with_file_size_limit(100_000) do lift
+                    write_batch!(
+                        sink,
+                        SignalingBatch(batch, 3000, () -> (raised[] = true; lift())),
+                    )
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && !raised[]
+            close_sink!(sink)
+        end
+        # The marker of an incomplete day: thrown, and nothing left behind.
+        mktempdir() do dir
+            marker = joinpath(dir, "2026-07-30.csv.incomplete.toml")
+            err = try
+                with_file_size_limit(10) do _
+                    MarketTickStreamer._write_marker(marker, "the day is not over")
+                end
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && isempty(readdir(dir))
+        end
+    else
+        @test_skip "the raw sink and the marker under a file-size limit: Linux only"
+    end
+    if ispath("/dev/full")
+        mktempdir() do dir
+            # A part that is a link to /dev/full takes nothing (ENOSPC): a batch
+            # below a block fails at its flush, one above it at its first block.
+            for n in (10, 5000)
+                part_dir = joinpath(dir, "raw$n")
+                mkpath(part_dir)
+                symlink("/dev/full", joinpath(part_dir, "s_part001.jsonl"))
+                sink = open_raw_sink(part_dir, "s")
+                @test sink.part == 1
+                err = try
+                    write_batch!(sink, batch[1:n])
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test close(sink.io) === nothing
+            end
+            # A spill file names the scratch space.
+            pool = MarketTickStreamer.SpillPool(mktempdir(dir), 2)
+            key = ("A", Date(2026, 1, 1))
+            symlink("/dev/full", MarketTickStreamer._spill_path(pool, key))
+            handle = MarketTickStreamer._spill_handle!(pool, key)
+            @test handle isa MarketTickStreamer._CheckedWriter &&
+                  handle.resource === :scratch
+            println(handle, "a line")
+            err = try
+                MarketTickStreamer._close_all!(pool)
+                nothing
+            catch e
+                e
+            end
+            @test err isa ResourceError && err.resource === :scratch
+            # The sidecar's rewrite, its temporary a link to /dev/full: thrown for
+            # a small content and for one block above the stream's buffer (which
+            # was renamed onto the sidecar as it was); the sidecar keeps its
+            # content and the temporary is removed.
+            sidecar = joinpath(dir, "s.meta.toml")
+            write(sidecar, "status = \"running\"\n")
+            for content in ("status = \"completed\"\n", "x"^100_000)
+                symlink("/dev/full", sidecar * ".partial")
+                err = try
+                    MarketTickStreamer._rewrite_atomic(io -> write(io, content), sidecar)
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && err.resource === :disk
+                @test read(sidecar, String) == "status = \"running\"\n"
+                @test !ispath(sidecar * ".partial") && !islink(sidecar * ".partial")
+            end
+        end
+    else
+        @test_skip "writes to /dev/full: not on this system"
+    end
+    mktempdir() do dir
+        # With room, the rewrite replaces the sidecar and leaves no temporary.
+        sidecar = joinpath(dir, "s.meta.toml")
+        write(sidecar, "status = \"running\"\n")
+        @test MarketTickStreamer._rewrite_atomic(
+            io -> write(io, "status = \"completed\"\n"),
+            sidecar,
+        ) == sidecar
+        @test read(sidecar, String) == "status = \"completed\"\n"
+        @test readdir(dir) == ["s.meta.toml"]
+    end
+end
+
 @testset "session lock: a starter displaced while it settles gives way" begin
     mktempdir() do dir
         lockfile = joinpath(dir, ".session.lock")

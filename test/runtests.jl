@@ -119,6 +119,67 @@ sample_trade(i; sym = "AAPL") = Trade(
     i,
 )
 
+# The soft file-size limit of the process stands in for a disk that cannot take
+# a file: with SIGXFSZ ignored, a write past `bytes` stores what fits and fails
+# with EFBIG. `f(lift)` runs under the limit, `lift()` raises it again inside
+# `f`, and the limit found is restored afterwards. The limit holds for every
+# file the process writes meanwhile, its redirected output included: `f` must
+# log nothing. Linux only (the two constants are the kernel's).
+const FILE_SIZE_LIMIT_AVAILABLE = Sys.islinux()
+function with_file_size_limit(f, bytes::Integer)
+    rlimit_fsize, sigxfsz, sig_ign = Cint(1), Cint(25), Ptr{Cvoid}(1)
+    found = Ref{NTuple{2,UInt64}}((0, 0))
+    ccall(:getrlimit, Cint, (Cint, Ptr{Cvoid}), rlimit_fsize, found) == 0 ||
+        error("getrlimit failed")
+    ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), sigxfsz, sig_ign)
+    function set(soft)
+        limit = Ref{NTuple{2,UInt64}}((UInt64(soft), found[][2]))
+        ccall(:setrlimit, Cint, (Cint, Ptr{Cvoid}), rlimit_fsize, limit) == 0 ||
+            error("setrlimit failed")
+        return nothing
+    end
+    set(bytes)
+    try
+        return f(() -> set(found[][1]))
+    finally
+        set(found[][1])
+    end
+end
+
+# A stream that stores `room` bytes and no more, as a file on a full disk does
+# for a block above the buffer of an `IOStream`: the count comes back short and
+# nothing is thrown.
+mutable struct ShortStream <: IO
+    taken::Vector{UInt8}
+    room::Int
+    flushes::Int
+    open::Bool
+    close_errno::Int        # what its close fails with; 0: it does not fail
+end
+ShortStream(room::Integer = typemax(Int); close_errno::Integer = 0) =
+    ShortStream(UInt8[], room, 0, true, close_errno)
+function Base.unsafe_write(s::ShortStream, p::Ptr{UInt8}, n::UInt)
+    k = min(Int(n), s.room - length(s.taken))
+    append!(s.taken, unsafe_wrap(Vector{UInt8}, p, k))
+    return k
+end
+Base.flush(s::ShortStream) = (s.flushes += 1; nothing)
+function Base.close(s::ShortStream)
+    s.open = false
+    s.close_errno == 0 || throw(SystemError("close", s.close_errno))
+    return nothing
+end
+Base.isopen(s::ShortStream) = s.open
+
+# A batch that calls `at_index` when the sink reads print `index`.
+struct SignalingBatch{F} <: AbstractVector{Trade}
+    trades::Vector{Trade}
+    index::Int
+    at_index::F
+end
+Base.size(b::SignalingBatch) = size(b.trades)
+Base.getindex(b::SignalingBatch, i::Int) = (i == b.index && b.at_index(); b.trades[i])
+
 # A logger whose every message throws, as a log file on a full disk would.
 struct ThrowingLogger <: Base.CoreLogging.AbstractLogger end
 Base.CoreLogging.min_enabled_level(::ThrowingLogger) = Base.CoreLogging.Debug
