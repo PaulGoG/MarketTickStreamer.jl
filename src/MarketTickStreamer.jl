@@ -134,6 +134,7 @@ public DEFAULT_CONFIG, BYTES_PER_PRINT
 include("errors.jl")
 include("schema.jl")
 include("config.jl")
+include("diskio.jl")
 include("sinks.jl")
 include("quality.jl")
 include("resample.jl")

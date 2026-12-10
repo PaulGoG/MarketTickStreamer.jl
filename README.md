@@ -356,6 +356,7 @@ Citation metadata is in [`CITATION.cff`](CITATION.cff). BibTeX:
 │   ├── errors.jl           # exception types: MarketTickStreamerError and its subtypes
 │   ├── schema.jl           # Trade struct; Int64-ns timestamps; RFC 3339 parsing; reader pages
 │   ├── config.jl           # TOML loading/validation; .env credential loading
+│   ├── diskio.jl           # writes that reach their file or throw ResourceError
 │   ├── sinks.jl            # raw NDJSON sink (append-only, rolling); compaction
 │   ├── quality.jl          # dedup, session QA report, disk-space probe,
 │   │                       #   sale-condition (price-forming) predicates
