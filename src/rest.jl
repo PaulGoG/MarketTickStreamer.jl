@@ -210,32 +210,42 @@ function _warn_shared_thread(
     return nothing
 end
 
-# The pause between two looks of a caller that waits for a task it started, in
-# seconds.
+# The longest pause between two looks of a caller that waits for a task it
+# started, in seconds.
 const CALLER_POLL_S = 0.01
 
-# Wait for `task` to end, waiting anew every `CALLER_POLL_S`; nothing is thrown
-# for a task that failed. Julia throws an interrupt in the task that last
+# Wait for `task` to end, waiting anew at least every `CALLER_POLL_S`; nothing is
+# thrown for a task that failed. Julia throws an interrupt in the task that last
 # waited on its first thread. A caller that waited there once, for a request of
 # seconds or a chunk of minutes, is that task only until another one waits
 # there, and without an interactive thread others do: the refresh timer of a
 # session's lock, from its first refresh on, took the interrupt whenever the
 # request's own tasks were waiting on a silent host, and the call went on. A
 # caller that waits anew every few milliseconds is the last to have waited but
-# for that long after another task did.
+# for that long after another task did. The pause between two looks is a
+# twentieth of the time waited so far, from a millisecond up to
+# `CALLER_POLL_S`, so that a task's end is seen within a twentieth of its
+# duration: a fixed pause of 10 ms cost each chunk of a transfer 5.5 ms on
+# average, which doubled the time of one from a host on the same machine.
 function _wait_often(task::Task)
+    began = time_ns()
     while !istaskdone(task)
-        sleep(CALLER_POLL_S)
+        sleep(clamp((time_ns() - began) / 2.0e10, 0.001, CALLER_POLL_S))
     end
     return nothing
 end
 
-# `sleep(delay)` in pieces of at most `STOP_POLL_S`, for a pause in the caller's
-# own task: the caller waits anew with each piece, as in `_wait_often`.
+# A pause of `delay` seconds in the caller's own task, slept in pieces of at
+# most `STOP_POLL_S`: the caller waits anew with each piece, as in
+# `_wait_often`. The time is taken from the monotonic clock, as `sleep` takes
+# it: a step of the system's clock neither cuts short a pause that a server
+# asked for nor stretches one. A delay that is negative or not finite is
+# refused, as `sleep` refuses it.
 function _sleep_often(delay::Real)
-    until = time() + delay
+    delay >= 0 && isfinite(delay) || throw(ArgumentError("cannot sleep for $delay seconds"))
+    began = time_ns()
     while true
-        left = until - time()
+        left = delay - (time_ns() - began) / 1.0e9
         left > 0 || return nothing
         sleep(min(left, STOP_POLL_S))
     end
