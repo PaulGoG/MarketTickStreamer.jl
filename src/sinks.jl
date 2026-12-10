@@ -97,9 +97,9 @@ end
 """
     write_batch!(s::RawSink, trades) -> RawSink
 
-Append a batch of trades as NDJSON lines and flush the stream once (buffered
-writes reach the OS per batch, not per line). Rolls to a new part once a batch
-brings the file to the size limit; a batch is not split.
+Append a batch of trades as NDJSON lines. The lines reach the file in blocks
+of 64 KiB and at the end of the batch, not line by line. Rolls to a new part
+once a batch brings the file to the size limit; a batch is not split.
 
 The batch has reached the file when the call returns. A file that cannot take
 it (a full disk, a quota, a size limit) throws [`ResourceError`](@ref); the
@@ -121,7 +121,9 @@ end
     close_sink!(s::RawSink) -> Nothing
 
 Write what the sink still holds and close its file. A file that cannot take it
-is closed all the same and [`ResourceError`](@ref) is thrown. The file is never
+is closed all the same and [`ResourceError`](@ref) is thrown. An interrupt
+leaves the part open with what the sink still holds, and the call can be
+repeated. The file is never
 reopened, and the sink takes no further writes. A part the sink opened and
 never wrote to (the part after a roll that ended the session, or the only part
 of a session without prints) is removed: an empty part carries nothing, and
@@ -309,8 +311,12 @@ function _write_day(path::AbstractString, out, format::Symbol, compression::Symb
                 out[!, c] = Arrow.DictEncode(out[!, c])
             end
             # Arrow.jl needs `position` of its stream and writes from a task of its
-            # own: the file is built in memory and written in one piece.
-            buf = IOBuffer()
+            # own: the file is built in memory and written in one piece. An
+            # uncompressed file takes about 44 bytes per print: sized for that at
+            # once, the buffer is not copied as it grows.
+            buf =
+                compression === :none ?
+                IOBuffer(; sizehint = 48 * size(out, 1) + CHECKED_BLOCK_BYTES) : IOBuffer()
             Arrow.write(
                 buf,
                 out;

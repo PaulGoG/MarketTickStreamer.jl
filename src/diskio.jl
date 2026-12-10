@@ -88,7 +88,8 @@ const CHECKED_BLOCK_BYTES = 1 << 16
 # `block` bytes or more goes to the file as it is, after what was pending. A
 # hand-over that fails leaves its bytes out of `pending`: the file then holds
 # the part of them that fit, and whoever catches the error decides what becomes
-# of the file. One task writes to it at a time.
+# of the file. An interrupt signal does not part the taking of a block from its
+# write (`_hand_over!`). One task writes to it at a time.
 struct _CheckedWriter{T<:IO} <: IO
     io::T
     path::String
@@ -107,10 +108,21 @@ function _CheckedWriter(
     return _CheckedWriter(io, String(path), IOBuffer(), Int(block), resource)
 end
 
+# What is pending, written to the file as one block. The block is taken and
+# written with the interrupt signal held back (`disable_sigint`; a write and a
+# flush do not switch tasks): a signal between the two would leave the block
+# in neither place, and a close that an interrupt ended is repeated on the
+# strength of what is still pending. The signal is thrown once the write has
+# ended. When that write failed, the interrupt is thrown in place of its
+# `ResourceError`, as in `_lock_through_interrupts`, and the block is in
+# neither place: a file that could not take its last block while an interrupt
+# was held back is cut without that being reported. Julia's forced interrupt,
+# which several signals in quick succession bring about, is not held back.
 function _hand_over!(w::_CheckedWriter)
     position(w.pending) == 0 && return nothing
-    data = take!(w.pending)
-    _write_through(w.io, data; resource = w.resource)
+    disable_sigint() do
+        _write_through(w.io, take!(w.pending); resource = w.resource)
+    end
     return nothing
 end
 
@@ -140,14 +152,16 @@ Base.isopen(w::_CheckedWriter) = isopen(w.io)
 
 # What is pending goes to the file, which is then closed. When the file cannot
 # take it, the file is closed all the same and that failure is thrown; a close
-# that itself reports a full disk throws `ResourceError`. A second close does
-# nothing.
+# that itself reports a full disk throws `ResourceError`. An interrupt leaves
+# the file open, with what is still pending in place: the close can be
+# repeated, and the capture's shutdown does repeat it. A close after a close
+# that returned does nothing.
 function Base.close(w::_CheckedWriter)
     isopen(w.io) || return nothing
     try
         _hand_over!(w)
-    catch
-        _close_quietly(w.io)
+    catch e
+        e isa InterruptException || _close_quietly(w.io)
         rethrow()
     end
     _close_checked(w.io, w.path; resource = w.resource)
@@ -169,7 +183,8 @@ end
 # afterwards and `f`'s value returned. What `f` wrote has reached the file when
 # this returns, and a file that could not take it has thrown `ResourceError`.
 # When `f` fails, the file is closed without what was still pending and `f`'s
-# failure is thrown.
+# failure is thrown. The file is closed whatever ends the call, an interrupt in
+# the close included: nobody else holds the writer.
 function _checked_open(
     f,
     path::AbstractString,
@@ -184,6 +199,11 @@ function _checked_open(
         _close_quietly(w.io)
         rethrow()
     end
-    close(w)
+    try
+        close(w)
+    catch
+        _close_quietly(w.io)
+        rethrow()
+    end
     return value
 end

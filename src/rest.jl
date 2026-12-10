@@ -181,9 +181,14 @@ _backoff(delay::Real, stopped) = (timedwait(stopped, delay; pollint = STOP_POLL_
 # the caller alone. Without one the call's tasks share the thread with it and
 # the interrupt can land in any of them: `risk` says what that costs. It is
 # `nothing` for a vendor download, whose transfer ends with the interrupt
-# wherever it lands. With a second thread in the pool the interrupt can also
-# end the process, with a fatal error raised in a task that is finishing,
-# where nothing catches it (JuliaLang/julia#56462).
+# whichever of its own tasks takes it. The refresh timer of a session's lock
+# is not one of them: from the lock's first refresh on, a minute into the
+# session, it takes an interrupt that arrives while every task of the transfer
+# waits, as on a host gone silent, and the call goes on (measured under
+# `--threads=1` and under `--threads=2,0`). The manual lists the case; no
+# warning names it. With a second thread in the pool the interrupt
+# can also end the process, with a fatal error raised in a task that is
+# finishing, where nothing catches it (JuliaLang/julia#56462).
 function _warn_shared_thread(
     risk::Union{Nothing,AbstractString};
     interactive::Integer = Threads.nthreads(:interactive),
