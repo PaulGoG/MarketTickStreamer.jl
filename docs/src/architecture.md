@@ -290,6 +290,16 @@ pages (the clock call before a capture, IEX's index before a fetch).
   files open and so stays inside the file-descriptor limit however many
   symbol-days the input spans; a channel-occupancy warning fires when the
   sink lags the stream (>80% capacity).
+- **Writes the disk cannot take**: a raw part, the scratch copy of a spill
+  compaction, a day file, a sidecar and a marker are written through one
+  checked writer (`src/diskio.jl`), as a vendor download is. Julia's
+  `IOStream` returns a short count without an error for a block above its
+  32 KiB buffer that the file cannot take, and drops a smaller one when the
+  flush that writes it fails, so a writer that does not look loses bytes
+  silently. Here such a write throws `ResourceError`. A day file and a sidecar
+  go to a temporary name and are renamed, so each is whole or as it was; a
+  raw part holds the lines that fit, the last of them possibly cut, and the
+  failure ends its session.
 - **REST requests**: every request carries a read and a
   connection timeout (`[rest]`), so a server that accepts a connection and
   goes silent cannot block a backfill for good. Timeouts, refused or dropped

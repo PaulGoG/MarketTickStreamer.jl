@@ -6,6 +6,37 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- A CSV day file written to a disk that could not take it was cut without an
+  error. `compact_raw` returned the file's path as on success: of 100 000
+  prints compacted into a filesystem with 2 MiB free, the file under the
+  day's name held 30 161 rows, the last one cut, and there was no exception,
+  no log record and no marker. A day compacted again took the cut file under
+  its name, the whole one kept as its `_#1` backup. Julia's `IOStream`
+  returns a short count and throws nothing for a block above its 32 KiB
+  buffer that the file cannot take, and CSV.jl does not look at the counts of
+  its writes. A day file is now written whole or not at all: the write throws
+  `ResourceError` and the day keeps the file it had. Present since 0.1.0. An
+  Arrow day file threw `SystemError` at its close in the cases run and throws
+  `ResourceError` now. A CSV day file that ends in the middle of a row was
+  written that way: compact the day again from its raw parts, or import its
+  vendor file again.
+- The raw sink, the sidecars and the incomplete-day marker lost bytes without
+  an error when room returned while they wrote. A batch of 5000 prints
+  written to a part whose size limit was lifted in mid-batch was counted as
+  written: the part was as long as the batch and held 2778 of its lines.
+  While the file could not grow these writes threw `SystemError`. Each now
+  throws `ResourceError` at the first block the file cannot take, and a part
+  then holds the lines that fit, the last of them possibly cut. The scratch
+  copy of a spill compaction, written in the same way, goes through the same
+  check and names `:scratch` as the resource.
+- A sidecar rewrite that failed left `<sidecar>.partial` beside the sidecar;
+  the temporary file is removed.
+
+### Changed
+- An Arrow day file is serialized in memory before it is written, so that the
+  write can be checked as one block. Its bytes are those of earlier releases.
+
 ## [2.4.3] - 2026-12-10
 
 Corrections to how a vendor download meets an interrupt, and one to what the
