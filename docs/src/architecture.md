@@ -150,7 +150,8 @@ a backfill, the size and checksum lookups of the vendor fetchers and their
 downloads. HTTP.jl runs a request in tasks of the pool of the task that sends
 it, and on the first thread the one reading the response takes an interrupt
 meant for the caller. While the response has yet to begin, it passes the
-interrupt on at once; not always under `--threads=N,0`, as told below. Taken
+interrupt on at once; through 2.4.4 not always under `--threads=N,0`, as told
+below. Taken
 while the body of a request read whole arrives (the
 clock call, a backfill page), the interrupt is lost: the request runs on to its
 read timeout and is retried, and a retry that succeeds lets the call return as
@@ -189,9 +190,10 @@ and where the interrupt lands decides what it does:
   a backfill page), it is lost: the request runs on to its read timeout and is
   retried, and when the retry succeeds the call goes on as if Ctrl-C had not
   been pressed. Taken while the body of a download arrives, it ends the
-  download at once. With `--threads=N,0` a request read whole lost it before
-  the response had begun as well, in the runs measured: the request ran on to
-  its read timeout;
+  download at once. Through 2.4.4, under `--threads=N,0`, a request read
+  whole lost it before the response had begun as well, and ran on to its read
+  timeout: in 7 of 10 trials under `--threads=2,0`. The caller now waits anew
+  every few milliseconds and took it in 10 of 10;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
   lock. The timer is the task that last waited only in the instant after a
