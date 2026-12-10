@@ -256,7 +256,7 @@ function _each_trades_page(
         token = get(o, :next_page_token, nothing)
         (token === nothing || token == "") && break
         query["page_token"] = String(token::String)
-        sleep(rate_sleep_s)
+        _sleep_often(rate_sleep_s)
     end
     return total
 end

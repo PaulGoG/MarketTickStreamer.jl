@@ -171,8 +171,8 @@ _is_stopped(::Nothing) = false
 _is_stopped(stopped) = stopped()::Bool
 
 # The pause before a retry. Under a `stopped` predicate it ends once the
-# predicate is true.
-_backoff(delay::Real, ::Nothing) = sleep(delay)
+# predicate is true. Without one the caller sleeps in pieces (`_sleep_often`).
+_backoff(delay::Real, ::Nothing) = _sleep_often(delay)
 _backoff(delay::Real, stopped) = (timedwait(stopped, delay; pollint = STOP_POLL_S); nothing)
 
 # What a call without an interactive thread says at its start. Julia throws an
@@ -182,13 +182,13 @@ _backoff(delay::Real, stopped) = (timedwait(stopped, delay; pollint = STOP_POLL_
 # the interrupt can land in any of them: `risk` says what that costs. It is
 # `nothing` for a vendor download, whose transfer ends with the interrupt
 # whichever of its own tasks takes it. The refresh timer of a session's lock
-# is not one of them: from the lock's first refresh on, a minute into the
-# session, it takes an interrupt that arrives while every task of the transfer
-# waits, as on a host gone silent, and the call goes on (measured under
-# `--threads=1` and under `--threads=2,0`). The manual lists the case; no
-# warning names it. With a second thread in the pool the interrupt
-# can also end the process, with a fatal error raised in a task that is
-# finishing, where nothing catches it (JuliaLang/julia#56462).
+# is not one of them: through 2.4.4 it took an interrupt that arrived after
+# the lock's first refresh, a minute into the session, while every task of the
+# transfer waited, as on a host gone silent, and the call went on. The caller
+# now waits anew every few milliseconds (`_wait_often`), which leaves the
+# timer that long after each refresh. With a second thread in the pool the
+# interrupt can also end the process, with a fatal error raised in a task that
+# is finishing, where nothing catches it (JuliaLang/julia#56462).
 function _warn_shared_thread(
     risk::Union{Nothing,AbstractString};
     interactive::Integer = Threads.nthreads(:interactive),
@@ -210,22 +210,51 @@ function _warn_shared_thread(
     return nothing
 end
 
+# The pause between two looks of a caller that waits for a task it started, in
+# seconds.
+const CALLER_POLL_S = 0.01
+
+# Wait for `task` to end, waiting anew every `CALLER_POLL_S`; nothing is thrown
+# for a task that failed. Julia throws an interrupt in the task that last
+# waited on its first thread. A caller that waited there once, for a request of
+# seconds or a chunk of minutes, is that task only until another one waits
+# there, and without an interactive thread others do: the refresh timer of a
+# session's lock, from its first refresh on, took the interrupt whenever the
+# request's own tasks were waiting on a silent host, and the call went on. A
+# caller that waits anew every few milliseconds is the last to have waited but
+# for that long after another task did.
+function _wait_often(task::Task)
+    while !istaskdone(task)
+        sleep(CALLER_POLL_S)
+    end
+    return nothing
+end
+
+# `sleep(delay)` in pieces of at most `STOP_POLL_S`, for a pause in the caller's
+# own task: the caller waits anew with each piece, as in `_wait_often`.
+function _sleep_often(delay::Real)
+    until = time() + delay
+    while true
+        left = until - time()
+        left > 0 || return nothing
+        sleep(min(left, STOP_POLL_S))
+    end
+end
+
 # `f()` in a task of the default pool, its value returned and its failure thrown
 # as raised. HTTP.jl runs a request in tasks of the pool of the task that sends
 # it; from the main task they would wait on the first thread, where Julia throws
 # an interrupt in the task that last waited there, the one reading the response.
 # Taken there while the body arrives, the interrupt does not reach the caller:
 # the caller gets the read timeout instead, which is retried, and the interrupt
-# is lost. Here only the caller waits on that thread; an interrupt in its wait
-# is thrown at once, and the request ends on its own, within its timeouts.
+# is lost. Here, with an interactive thread, only the caller waits on that
+# thread; without one it waits anew every few milliseconds (`_wait_often`), so
+# that it is the task that last waited there. An interrupt in its wait is thrown
+# at once, and the request ends on its own, within its timeouts.
 function _in_default_pool(f)
     task = Threads.@spawn f()
-    try
-        wait(task)
-    catch e
-        e isa TaskFailedException && e.task === task && throw(task.exception)
-        rethrow()
-    end
+    _wait_often(task)
+    istaskfailed(task) && throw(task.exception)
     return fetch(task)
 end
 
@@ -448,16 +477,20 @@ end
 # failure of the attempt, the attempt's writes stop, after one in progress,
 # before anything is thrown; an interrupt is thrown then, and the attempt's
 # request ends on its own. The attempt is started inside the handler that
-# stops it: an interrupt between its start and the wait stops it as well.
+# stops it: an interrupt between its start and the wait stops it as well. The
+# caller waits anew every few milliseconds (`_wait_often`).
 function _await_attempt(f, guard::_WriteGuard)
-    attempt = nothing
-    try
-        attempt = Threads.@spawn f()
-        wait(attempt)
-    catch e
+    attempt = try
+        task = Threads.@spawn f()
+        _wait_often(task)
+        task
+    catch
         _stop!(guard)
-        e isa TaskFailedException && e.task === attempt && throw(e.task.exception)
         rethrow()
+    end
+    if istaskfailed(attempt)
+        _stop!(guard)
+        throw(attempt.exception)
     end
     return nothing
 end

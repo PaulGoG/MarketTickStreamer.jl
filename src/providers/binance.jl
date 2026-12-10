@@ -252,7 +252,7 @@ function historical_trades(
         (done || length(rows) < page_limit) && break
         delete!(query, "startTime")
         query["fromId"] = string(last_id + 1)
-        sleep(rate_sleep_s)
+        _sleep_often(rate_sleep_s)
     end
     return (; trades = pages.kept, prints = pages.prints)
 end

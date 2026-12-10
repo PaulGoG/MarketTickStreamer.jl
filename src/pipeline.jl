@@ -1229,7 +1229,7 @@ function _run_backfill(cfg::Config, sid::AbstractString, provider::AbstractProvi
             stored += n_stored
             summary.ticks = total
             summary.ticks_processed = stored
-            bulk && sleep(cfg.backfill_rate_sleep_s)
+            bulk && _sleep_often(cfg.backfill_rate_sleep_s)
             @info "backfilled" symbol = sym day trades = n stored = n_stored
         end
         @info "backfill finished" status = summary.status days = length(processed) ticks =
