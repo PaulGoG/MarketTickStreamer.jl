@@ -2931,7 +2931,15 @@ end
     @test 0.25 < t < 2.0
     t = @elapsed sleep_often(0.35)
     @test 0.35 <= t < 2.0
-    @test (@elapsed sleep_often(0)) < 0.2 && sleep_often(-1) === nothing
+    @test (@elapsed sleep_often(0)) < 0.2
+    # A delay that `sleep` refuses is refused.
+    @test_throws ArgumentError sleep_often(-1)
+    @test_throws ArgumentError sleep_often(NaN)
+    @test_throws ArgumentError sleep_often(Inf)
+    # A task that has ended is seen at the first look.
+    ended = Threads.@spawn nothing
+    wait(ended)
+    @test (@elapsed wait_often(ended)) < 0.2
     @test MarketTickStreamer.CALLER_POLL_S == 0.01
     if Sys.isunix()
         child = joinpath(@__DIR__, "last_waiter_child.jl")
@@ -2953,7 +2961,9 @@ end
                 wait(hold)                       # no answer
             else
                 HTTP.setstatus(http, 503)
-                HTTP.setheader(http, "Retry-After" => "30")
+                # The longest pause a server is granted: it outlasts the test,
+                # whose three children are signalled one after another.
+                HTTP.setheader(http, "Retry-After" => "600")
                 HTTP.setheader(http, "Content-Length" => "0")
                 HTTP.startwrite(http)
                 Threads.atomic_add!(hits[mode], 1)
@@ -2987,7 +2997,12 @@ end
                     # and its caller waits.
                     @test timedwait(() -> said(mode, "READY"), 300.0) === :ok
                     @test timedwait(() -> hits[mode][] >= 1, 120.0) === :ok
-                    sleep(1.0)
+                    # Two seconds for the child to take what the host has sent
+                    # and for every task of the call to wait: with less, a
+                    # child still compiling could let another task of the call
+                    # take the signal, and the test would pass whatever the
+                    # caller does.
+                    sleep(2.0)
                     # The other task waits now, after the caller did.
                     println(r.poke.in, "wait")
                     flush(r.poke.in)
