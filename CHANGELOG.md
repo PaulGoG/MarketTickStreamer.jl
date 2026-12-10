@@ -6,6 +6,20 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.4] - 2026-12-10
+
+Corrections to how the package writes its own files to a disk that cannot take
+them. A CSV day file written to a full disk could be cut without an error and
+take the day's name, and a batch of the raw sink written while room returned
+was counted as written with part of it missing. A day file, a raw part, the
+scratch copy of a spill compaction, a sidecar and a marker are now written
+through one check and throw `ResourceError` when the file cannot take them; a
+day file is written whole or not at all. One sentence of the manual on
+interrupts without an interactive thread left out an exception that the same
+page lists, and has it now. No file, configuration key, status or exported
+name is added, removed or redefined. Where such a write reported a full disk
+before, it did so as `SystemError`; it is a `ResourceError` now.
+
 ### Fixed
 - A CSV day file written to a disk that could not take it was cut without an
   error and took the day's name. `compact_raw` returned the file's path as on
@@ -1574,7 +1588,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.3...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.4...HEAD
+[2.4.4]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.3...v2.4.4
 [2.4.3]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...v2.4.1
