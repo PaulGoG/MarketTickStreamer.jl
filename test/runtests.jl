@@ -122,16 +122,20 @@ sample_trade(i; sym = "AAPL") = Trade(
 # The soft file-size limit of the process stands in for a disk that cannot take
 # a file: with SIGXFSZ ignored, a write past `bytes` stores what fits and fails
 # with EFBIG. `f(lift)` runs under the limit, `lift()` raises it again inside
-# `f`, and the limit found is restored afterwards. The limit holds for every
-# file the process writes meanwhile, its redirected output included: `f` must
-# log nothing. Linux only (the two constants are the kernel's).
-const FILE_SIZE_LIMIT_AVAILABLE = Sys.islinux()
+# `f`, and the limit and the signal's handler found are restored afterwards.
+# The limit holds for every file the process writes meanwhile, on every
+# thread, its redirected output included: `f` must log nothing. The number of
+# the resource and of the signal and the layout of the limit (two 64-bit
+# words) are those of Linux on x86-64 and AArch64; elsewhere the cases that
+# need the limit are skipped.
+const FILE_SIZE_LIMIT_AVAILABLE =
+    Sys.islinux() && Sys.WORD_SIZE == 64 && Sys.ARCH in (:x86_64, :aarch64)
 function with_file_size_limit(f, bytes::Integer)
     rlimit_fsize, sigxfsz, sig_ign = Cint(1), Cint(25), Ptr{Cvoid}(1)
     found = Ref{NTuple{2,UInt64}}((0, 0))
     ccall(:getrlimit, Cint, (Cint, Ptr{Cvoid}), rlimit_fsize, found) == 0 ||
         error("getrlimit failed")
-    ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), sigxfsz, sig_ign)
+    handler = ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), sigxfsz, sig_ign)
     function set(soft)
         limit = Ref{NTuple{2,UInt64}}((UInt64(soft), found[][2]))
         ccall(:setrlimit, Cint, (Cint, Ptr{Cvoid}), rlimit_fsize, limit) == 0 ||
@@ -143,8 +147,43 @@ function with_file_size_limit(f, bytes::Integer)
         return f(() -> set(found[][1]))
     finally
         set(found[][1])
+        ccall(:signal, Ptr{Cvoid}, (Cint, Ptr{Cvoid}), sigxfsz, handler)
     end
 end
+
+# Send the process the interrupt signal and keep the calling task running for
+# a while: the signal finds the task where it is.
+function signal_and_stay_busy()
+    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
+    t = time()
+    while time() - t < 0.3
+        sum(rand(16))                   # allocates: the thread passes safepoints
+    end
+    return nothing
+end
+
+# A stream that meets its first write with an interrupt and stores every
+# other: with `signal = true` the interrupt is the process's own signal, sent
+# as the write begins; otherwise it is thrown by the write, which stores
+# nothing.
+mutable struct InterruptingStream <: IO
+    taken::Vector{UInt8}
+    armed::Bool
+    signal::Bool
+    open::Bool
+end
+InterruptingStream(; signal::Bool) = InterruptingStream(UInt8[], true, signal, true)
+function Base.unsafe_write(s::InterruptingStream, p::Ptr{UInt8}, n::UInt)
+    if s.armed
+        s.armed = false
+        s.signal ? signal_and_stay_busy() : throw(InterruptException())
+    end
+    append!(s.taken, unsafe_wrap(Vector{UInt8}, p, n))
+    return Int(n)
+end
+Base.flush(::InterruptingStream) = nothing
+Base.close(s::InterruptingStream) = (s.open = false; nothing)
+Base.isopen(s::InterruptingStream) = s.open
 
 # A stream that stores `room` bytes and no more, as a file on a full disk does
 # for a block above the buffer of an `IOStream`: the count comes back short and

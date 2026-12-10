@@ -128,14 +128,6 @@ struct SignalingLock <: Base.AbstractLock
     inner::ReentrantLock
     armed::Base.RefValue{Bool}
 end
-function signal_and_stay_busy()
-    ccall(:kill, Cint, (Cint, Cint), getpid(), Base.SIGINT)
-    t = time()
-    while time() - t < 0.3
-        sum(rand(16))                   # allocates: the thread passes safepoints
-    end
-    return nothing
-end
 after_taking(l::SignalingLock) = l.armed[] && (l.armed[] = false; signal_and_stay_busy())
 Base.lock(l::SignalingLock) = (lock(l.inner); after_taking(l); nothing)
 function Base.trylock(l::SignalingLock)
@@ -712,29 +704,35 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         Base.exit_on_sigint(false)
         sl = SignalingLock(ReentrantLock(), Ref(true))
         runs = Ref(0)
+        # Set once the call has returned: a signal that reached the task only
+        # afterwards, in the sleep, was not held back by the call.
+        returned = Ref(false)
         outcome = try
             MarketTickStreamer._lock_through_interrupts(() -> (runs[] += 1), sl)
+            returned[] = true
             sleep(5.0)                  # a signal not delivered yet is thrown here
             :none
         catch e
             e
         end
-        @test outcome isa InterruptException
+        @test outcome isa InterruptException && !returned[]
         @test runs[] == 1
         # free for another task: not held once more than it was released
         @test fetch(Threads.@spawn (trylock(sl.inner) && (unlock(sl.inner); true)))
         finished = Ref(false)
+        returned[] = false
         outcome = try
             MarketTickStreamer._lock_through_interrupts(ReentrantLock()) do
                 signal_and_stay_busy()
                 finished[] = true
             end
+            returned[] = true
             sleep(5.0)
             :none
         catch e
             e
         end
-        @test outcome isa InterruptException
+        @test outcome isa InterruptException && !returned[]
         @test finished[]
     else
         @test_skip "an interrupt signal held back while a lock is taken and its body runs: the test task is not on the first thread of a Unix process"

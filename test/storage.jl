@@ -807,6 +807,40 @@ end
     @test err isa ResourceError && err.resource === :scratch
     @test s.taken == bytes(10)
     @test_throws SystemError close(writer(ShortStream(; close_errno = Libc.EIO), "mem"))
+    # A close that an interrupt ends leaves the stream open and can be repeated.
+    s = InterruptingStream(; signal = false)
+    w = writer(s, "mem"; block = 100)
+    write(w, bytes(10))
+    @test_throws InterruptException close(w)
+    @test s.open && isopen(w)
+    @test close(w) === nothing
+    @test !s.open
+    # The interrupt signal that arrives while a block is written is held back
+    # until the block is in the stream: nothing is lost between the pending
+    # bytes and the stream, and the close, repeated, finds nothing left to
+    # write. The stream sends the signal itself as its write begins; Julia
+    # delivers it to the task running on the first thread.
+    if Sys.isunix() && Threads.threadid() == 1
+        Base.exit_on_sigint(false)
+        s = InterruptingStream(; signal = true)
+        w = writer(s, "mem"; block = 100)
+        write(w, bytes(10))
+        returned = Ref(false)
+        outcome = try
+            close(w)
+            returned[] = true
+            sleep(5.0)                  # a signal not delivered yet is thrown here
+            :none
+        catch e
+            e
+        end
+        @test outcome isa InterruptException && !returned[]
+        @test s.taken == bytes(10) && s.open
+        @test close(w) === nothing
+        @test s.taken == bytes(10) && !s.open
+    else
+        @test_skip "an interrupt signal while a block is handed over: the test task is not on the first thread of a Unix process"
+    end
     @test_throws ArgumentError writer(ShortStream(), "mem"; block = 0)
 
     checked_open = MarketTickStreamer._checked_open
@@ -914,6 +948,29 @@ end
                 @test err isa ResourceError && err.resource === :disk
                 @test readdir(sym_dir) == [basename(only(files))]
                 @test read(only(files)) == whole
+                # The same with the day marked incomplete: the marker is written
+                # before the file, so the write that failed leaves it beside the
+                # file the day keeps, as the file contract says of any compaction
+                # that fails after placing its marker.
+                marker = only(files) * ".incomplete.toml"
+                err = try
+                    with_file_size_limit(100_000) do _
+                        quiet(
+                            () -> compact_raw(
+                                [sink.path, more.path],
+                                out;
+                                format,
+                                incomplete = true,
+                            ),
+                        )
+                    end
+                    nothing
+                catch e
+                    e
+                end
+                @test err isa ResourceError && isfile(marker)
+                @test read(only(files)) == whole
+                @test isempty(processed_files(out, "AAPL"; complete = true))
             end
         end
     else
@@ -1029,7 +1086,9 @@ end
                     e
                 end
                 @test err isa ResourceError && err.resource === :disk
-                @test read(sidecar, String) == "status = \"running\"\n"
+                # Not read when it is a link: a rewrite that renamed its temporary
+                # onto the sidecar made it one, to /dev/full.
+                @test !islink(sidecar) && read(sidecar, String) == "status = \"running\"\n"
                 @test !ispath(sidecar * ".partial") && !islink(sidecar * ".partial")
             end
         end
