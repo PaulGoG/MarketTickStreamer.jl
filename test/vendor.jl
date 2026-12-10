@@ -2907,3 +2907,106 @@ end
         )
     end
 end
+
+@testset "an interrupt reaches a caller without an interactive thread past another waiting task" begin
+    # Julia throws an interrupt in the task that last waited on its first
+    # thread. Under `--threads=1` every task of a call waits there, and so does
+    # the refresh timer of a session's lock: once it had waited after the
+    # caller, with the request's own tasks parked on a silent host, the first
+    # Ctrl-C ended the timer and the call went on. A child process makes one
+    # call against a host that does not answer further; a task beside it waits
+    # when told to, the caller having begun its wait before; a second later the
+    # child is sent the signal. The caller waits anew every few milliseconds
+    # and is the task the signal finds.
+    # The caller's wait ends with the task, however the task ended, and throws
+    # nothing of its own; a pause in pieces lasts as long as asked.
+    wait_often, sleep_often =
+        MarketTickStreamer._wait_often, MarketTickStreamer._sleep_often
+    quick = Threads.@spawn 7
+    @test wait_often(quick) === nothing && fetch(quick) == 7
+    failing = Threads.@spawn error("failed on purpose")
+    @test wait_often(failing) === nothing && istaskfailed(failing)
+    slow = Threads.@spawn sleep(0.3)
+    t = @elapsed wait_often(slow)
+    @test 0.25 < t < 2.0
+    t = @elapsed sleep_often(0.35)
+    @test 0.35 <= t < 2.0
+    @test (@elapsed sleep_often(0)) < 0.2 && sleep_often(-1) === nothing
+    @test MarketTickStreamer.CALLER_POLL_S == 0.01
+    if Sys.isunix()
+        child = joinpath(@__DIR__, "last_waiter_child.jl")
+        port = freeport(9061)
+        hold = Base.Event()
+        hits = Dict(m => Threads.Atomic{Int}(0) for m in ("download", "request", "backoff"))
+        server = HTTP.serve!("127.0.0.1", port; stream = true, verbose = false) do http
+            mode = String(strip(http.message.target, '/'))
+            if mode == "download"
+                HTTP.setstatus(http, 206)
+                HTTP.setheader(http, "Content-Range" => "bytes 0-8388607/40000000")
+                HTTP.setheader(http, "Content-Length" => "8388608")
+                HTTP.startwrite(http)
+                write(http, zeros(UInt8, 1000))
+                Threads.atomic_add!(hits[mode], 1)
+                wait(hold)                       # silent, the connection open
+            elseif mode == "request"
+                Threads.atomic_add!(hits[mode], 1)
+                wait(hold)                       # no answer
+            else
+                HTTP.setstatus(http, 503)
+                HTTP.setheader(http, "Retry-After" => "30")
+                HTTP.setheader(http, "Content-Length" => "0")
+                HTTP.startwrite(http)
+                Threads.atomic_add!(hits[mode], 1)
+            end
+            return nothing
+        end
+        mktempdir() do root
+            runs = Dict{String,Any}()
+            try
+                for mode in ("download", "request", "backoff")
+                    dir = joinpath(root, mode)
+                    mkpath(dir)
+                    out_path, err_path =
+                        joinpath(dir, "child.out"), joinpath(dir, "child.err")
+                    touch(out_path)
+                    poke = Pipe()
+                    cmd = `$(Base.julia_cmd()) --startup-file=no --threads=1
+                           --project=$(Base.active_project()) $child $mode
+                           http://127.0.0.1:$port/$mode $dir`
+                    process = run(
+                        pipeline(cmd; stdin = poke, stdout = out_path, stderr = err_path);
+                        wait = false,
+                    )
+                    close(poke.out)
+                    runs[mode] = (; process, poke, out_path)
+                end
+                said(mode, text) = occursin(text, read(runs[mode].out_path, String))
+                for mode in ("download", "request", "backoff")
+                    r = runs[mode]
+                    # The call is under way: its request has reached the host,
+                    # and its caller waits.
+                    @test timedwait(() -> said(mode, "READY"), 300.0) === :ok
+                    @test timedwait(() -> hits[mode][] >= 1, 120.0) === :ok
+                    sleep(1.0)
+                    # The other task waits now, after the caller did.
+                    println(r.poke.in, "wait")
+                    flush(r.poke.in)
+                    @test timedwait(() -> said(mode, "POKED"), 30.0) === :ok
+                    sleep(1.0)
+                    kill(r.process, Base.SIGINT)
+                    @test timedwait(() -> said(mode, "ENDED"), 10.0) === :ok
+                    @test said(mode, "ENDED InterruptException")
+                end
+            finally
+                notify(hold)
+                for r in values(runs)
+                    process_exited(r.process) || kill(r.process, Base.SIGKILL)
+                    close(r.poke)
+                end
+                close(server)
+            end
+        end
+    else
+        @test_skip "an interrupt signal sent to a child process: Unix only"
+    end
+end
