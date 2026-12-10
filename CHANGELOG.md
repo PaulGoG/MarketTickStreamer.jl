@@ -6,6 +6,19 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.3] - 2026-12-10
+
+Corrections to how a vendor download meets an interrupt, and one to what the
+manual says of Julia started without an interactive thread. An interrupt taken
+in the instant a task released one of a download's locks left the lock held,
+and a stop of the download then waited until SIGTERM; both locks are now taken
+and released with the signal held back. With `--threads=N,0` and N ≥ 2, Ctrl-C
+can end the Julia process: that is Julia's behavior, which this release does
+not remove. The manual had not told the layout apart from `--threads=1`, and a
+capture, a backfill and the day-file fetchers now warn of it at their start.
+No file, configuration key, status or exported name is added, removed or
+redefined.
+
 ### Changed
 - A backfill and the day-file fetchers (`fetch_itch50`, `fetch_iex_hist`)
   warn at their start, by thread layout, of what an interrupt can do, as a
@@ -1494,7 +1507,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.2...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.3...HEAD
+[2.4.3]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...v2.4.2
 [2.4.1]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.3.1...v2.4.0

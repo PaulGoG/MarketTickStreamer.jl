@@ -65,13 +65,13 @@ release tag and `[compat]` holds the major:
 MarketTickStreamer = "57360e3f-416d-4026-814a-7f453c6dc1fa"
 
 [sources]
-MarketTickStreamer = {url = "https://github.com/PaulGoG/MarketTickStreamer.jl", rev = "v2.4.2"}
+MarketTickStreamer = {url = "https://github.com/PaulGoG/MarketTickStreamer.jl", rev = "v2.4.3"}
 
 [compat]
 MarketTickStreamer = "2"
 ```
 
-`Pkg.add(url = "https://github.com/PaulGoG/MarketTickStreamer.jl", rev = "v2.4.2")`
+`Pkg.add(url = "https://github.com/PaulGoG/MarketTickStreamer.jl", rev = "v2.4.3")`
 writes the same entry into the active project. `rev = "main"` follows
 development instead of a release. That project copies `config/config.toml`
 and passes its own path to `load_config`.
