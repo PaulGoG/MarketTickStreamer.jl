@@ -194,13 +194,17 @@ and where the interrupt lands decides what it does:
   its read timeout;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
-  lock. The timer takes the interrupt when it arrives after the lock's first
-  refresh, a minute into the session, while every other task of the session
-  waits: with a download whose host had gone silent, in 14 of 14 trials
-  under `--threads=1` and in 6 of 6 under `--threads=2,0` on Julia 1.13.5,
-  where a second Ctrl-C then ended the call. Under `--threads=1` the first
-  Ctrl-C ended the call in 8 of 8 trials with the host still sending, and in
-  12 of 12 sent before the first refresh.
+  lock. The timer is the task that last waited only in the instant after a
+  refresh, one a minute: the caller of a download, of a request and of a
+  backfill's pauses waits anew every 10 ms, every 0.1 s in a pause, and a
+  capture's sink looks every 50 ms. Through 2.4.4 such a caller waited once,
+  and the timer took the interrupt whenever it arrived after the lock's
+  first refresh, a minute into the session, while the other tasks of the
+  session waited on a host gone silent: in 14 of 14 trials under
+  `--threads=1` and in 6 of 6 under `--threads=2,0` on Julia 1.13.5, where a
+  second Ctrl-C then ended the call. With the caller waiting anew, the first
+  Ctrl-C ended the call in 8 of 8 and in 6 of 6 trials under the same
+  conditions, and the timer went on refreshing.
 
 With `--threads=N,0` and N ≥ 2, Ctrl-C can also end the Julia process. Two
 ends were seen, both in a task that is finishing: `fatal: error thrown and no
@@ -234,9 +238,9 @@ request for a backfill. A bulk backfill and the day-file fetchers
 (`fetch_itch50`, `fetch_iex_hist`) warn under `--threads=N,0` and say nothing
 under `--threads=1`, where the interrupt ends a download whichever of the
 download's own tasks takes it. No warning names the cases that remain: the
-guard tasks of a capture, the session lock's refresh timer of any session, a
-bulk backfill included, and a request read whole outside a backfill's pages
-(the clock call before a capture, IEX's index before a fetch).
+guard tasks of a capture, the session lock's refresh timer in the instant
+after a refresh, and a request read whole outside a backfill's pages (the
+clock call before a capture, IEX's index before a fetch).
 
 ## 5. Failure handling
 

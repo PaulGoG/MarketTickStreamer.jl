@@ -6,6 +6,27 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+### Fixed
+- Without an interactive thread, the first Ctrl-C of a backfill or a download
+  that held the session's lock could go to the lock's refresh timer and be
+  lost. Julia throws an interrupt in the task that last waited on its first
+  thread, and from the lock's first refresh on, a minute into the session,
+  that was the timer whenever the caller and the tasks of its request were
+  waiting on a host that sent nothing: the call went on and the lock was no
+  longer refreshed (14 of 14 trials under `--threads=1`, 6 of 6 under
+  `--threads=2,0`, Julia 1.13.5; told in the manual since 2.4.4). The caller
+  of a download, of a request and of the pauses of a backfill now waits anew
+  every 10 ms, every 0.1 s in a pause, so that it is again the task that
+  last waited. Under the same conditions the first Ctrl-C ended the call in
+  8 of 8 trials under `--threads=1` and in 6 of 6 under `--threads=2,0`, and
+  the timer was still running afterwards. An interrupt that arrives in the
+  instant after a refresh, before the caller has waited again, still goes to
+  the timer; a capture waits as before.
+
+### Changed
+- A request and a chunk of a download return to their caller up to 10 ms
+  after they are complete: the caller looks every 10 ms.
+
 ## [2.4.4] - 2026-12-10
 
 Corrections to how the package writes its own files to a disk that cannot take
