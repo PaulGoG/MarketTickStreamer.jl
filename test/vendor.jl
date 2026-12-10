@@ -1795,8 +1795,24 @@ end
                 HTTP.Response(503)
             end
             qstop_log = Test.TestLogger()
+            # `f()` in a task of its own, awaited for `bound_s` seconds: whether
+            # it ended by then, and what it returned or threw. A call that has
+            # not ended is ended with an interrupt: a transfer that never
+            # learned of its failure would otherwise hold the suite without end.
+            function bounded(f, bound_s)
+                task = @async try
+                    f()
+                catch e
+                    e
+                end
+                ended = timedwait(() -> istaskdone(task), bound_s) === :ok
+                ended || schedule(task, InterruptException(); error = true)
+                timedwait(() -> istaskdone(task), 10.0)
+                return (; ended, value = istaskdone(task) ? fetch(task) : nothing)
+            end
             try
-                err = try
+                # The host holds its other two answers until the call has ended.
+                refused = bounded(30.0) do
                     Base.CoreLogging.with_logger(qstop_log) do
                         MarketTickStreamer._download_resumable(
                             "http://127.0.0.1:$qfail_port/x",
@@ -1810,10 +1826,9 @@ end
                             chunk_bytes = 1000,
                         )
                     end
-                    nothing
-                catch e
-                    e
                 end
+                @test refused.ended
+                err = refused.value
                 @test err isa VendorError && occursin("with status 400", err.msg)
                 @test qhits[] == 4
                 notify(qanswer)
@@ -2551,12 +2566,15 @@ end
             # a connection that fails for good ends the transfer; what was
             # appended is a prefix of the file, whole chunks only
             pf = joinpath(dir, "failing.bin")
-            @test_throws VendorError MarketTickStreamer._download_resumable(
-                "http://127.0.0.1:$port/f/failing.gz",
-                pf,
-                par;
-                chunk_bytes = 1 << 20,
-            )
+            failing = bounded(30.0) do
+                MarketTickStreamer._download_resumable(
+                    "http://127.0.0.1:$port/f/failing.gz",
+                    pf,
+                    par;
+                    chunk_bytes = 1 << 20,
+                )
+            end
+            @test failing.ended && failing.value isa VendorError
             kept = read(pf * ".partial")
             @test length(kept) in (1 << 20, 2 << 20) &&
                   kept == payload[1:length(kept)] &&

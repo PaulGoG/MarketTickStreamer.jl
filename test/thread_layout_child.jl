@@ -37,3 +37,8 @@ println("BACKFILL ", length(files))
 phase("bulk")
 bulk_files = run_backfill(load_config(ARGS[4]))
 println("BULK ", length(bulk_files))
+# A capture whose venue does not answer: it warns at its start, opens no
+# connection and ends `failed` once its retries are spent.
+phase("capture")
+captured = run_stream(load_config(ARGS[5]))
+println("CAPTURE ", captured.status, " ", captured.ticks)

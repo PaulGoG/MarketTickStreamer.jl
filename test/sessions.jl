@@ -706,9 +706,9 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
     # the body runs, is held back until the body has run and the lock is
     # released: the lock is not left held and the body is not cut short. The
     # task raises the signal itself at those two points and stays busy. Julia
-    # delivers it to the task on the first thread, which is this one when the
-    # suite runs with an interactive thread; elsewhere the case is skipped.
-    if Sys.isunix() && Threads.threadpool() === :interactive && Threads.threadid() == 1
+    # delivers it to the task running on the first thread: this one, with or
+    # without an interactive thread, as long as it runs there.
+    if Sys.isunix() && Threads.threadid() == 1
         Base.exit_on_sigint(false)
         sl = SignalingLock(ReentrantLock(), Ref(true))
         runs = Ref(0)
@@ -736,6 +736,8 @@ Base.unlock(l::SignalingLock) = unlock(l.inner)
         end
         @test outcome isa InterruptException
         @test finished[]
+    else
+        @test_skip "an interrupt signal held back while a lock is taken and its body runs: the test task is not on the first thread of a Unix process"
     end
 end
 
@@ -1001,6 +1003,15 @@ end
     page_single =
         "no interactive thread: an interrupt taken while a page is requested can be " *
         "lost; start Julia with an interactive thread (--threads=auto or --threads=N,1)"
+    sink_shared =
+        "no interactive thread: an interrupt can end the sink task and lose the " *
+        "prints it has not written, and with more than one thread it can end the " *
+        "Julia process; start Julia with an interactive thread " *
+        "(--threads=auto or --threads=N,1)"
+    sink_single =
+        "no interactive thread: an interrupt can end the sink task and lose the " *
+        "prints it has not written; start Julia with an interactive thread " *
+        "(--threads=auto or --threads=N,1)"
     # What each call of the child is to say, by the marker it writes before it.
     expected = Dict(
         "2,0" => (
@@ -1008,12 +1019,14 @@ end
             "iex" => process_only,
             "rest" => page_shared,
             "bulk" => process_only,
+            "capture" => sink_shared,
         ),
         "1" => (
             "itch" => nothing,
             "iex" => nothing,
             "rest" => page_single,
             "bulk" => nothing,
+            "capture" => sink_single,
         ),
     )
     mktempdir() do root
@@ -1046,11 +1059,20 @@ end
                     start_date = string(MOCK_BINANCE_EPOCH),
                     end_date = string(MOCK_BINANCE_EPOCH),
                 )
+                # A capture of a venue that does not answer: the stream's port is
+                # the closed one, so the session ends once its one retry is spent.
+                capture_dir = joinpath(dir, "capture")
+                mkpath(capture_dir)
+                capture_config_path = mock_binance_config_toml(
+                    capture_dir;
+                    ws_port = closed_port,
+                    rest_port = rest_port,
+                )
                 out_path = joinpath(dir, "child.out")
                 err_path = joinpath(dir, "child.err")
                 cmd = `$(Base.julia_cmd()) --startup-file=no --threads=$layout
                        --project=$(Base.active_project()) $child $config_path $dir
-                       $closed_port $bulk_config_path`
+                       $closed_port $bulk_config_path $capture_config_path`
                 procs[layout] =
                     run(pipeline(cmd; stdout = out_path, stderr = err_path); wait = false)
                 paths[layout] = (out_path, err_path)
@@ -1066,6 +1088,7 @@ end
                 @test count("FETCH threw", out) == 2
                 @test occursin("BACKFILL 1", out)
                 @test occursin("BULK 1", out)
+                @test occursin("CAPTURE failed 0", out)
                 @test !occursin("no interactive thread", out)
                 # Each record belongs to the call that issued it: the counts
                 # alone do not tell a REST backfill from a bulk one.
