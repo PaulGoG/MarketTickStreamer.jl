@@ -14,7 +14,9 @@ Threads.@spawn while !eof(stdin)
     readline(stdin)
     say("POKED")
 end
-policy = M.RestPolicy(30, 5, 1)
+# A read timeout that outlasts the test: the parent signals the children one
+# after another, and a request that timed out meanwhile would end by itself.
+policy = M.RestPolicy(600, 5, 1)
 say("READY")
 outcome = try
     if mode == "download"

@@ -2932,14 +2932,26 @@ end
     t = @elapsed sleep_often(0.35)
     @test 0.35 <= t < 2.0
     @test (@elapsed sleep_often(0)) < 0.2
-    # A delay that `sleep` refuses is refused.
+    # A delay that `sleep` refuses is refused. The infinite one is tried in a
+    # task and given two seconds: accepted, it would be slept without end.
     @test_throws ArgumentError sleep_often(-1)
     @test_throws ArgumentError sleep_often(NaN)
-    @test_throws ArgumentError sleep_often(Inf)
-    # A task that has ended is seen at the first look.
+    endless = Threads.@spawn sleep_often(Inf)
+    @test timedwait(() -> istaskdone(endless), 2.0) === :ok
+    @test istaskfailed(endless) && endless.exception isa ArgumentError
+    # A task that has ended is seen at the first look, before any pause: the
+    # shortest of twenty waits takes less than a millisecond, where the
+    # shortest pause takes two.
     ended = Threads.@spawn nothing
     wait(ended)
-    @test (@elapsed wait_often(ended)) < 0.2
+    @test minimum(@elapsed(wait_often(ended)) for _ in 1:20) < 0.001
+    # The pause before a look: a twentieth of the time waited, from a
+    # millisecond up to the longest one.
+    pause = MarketTickStreamer._look_pause
+    @test pause(0) == 0.001 && pause(19_000_000) == 0.001
+    @test pause(40_000_000) ≈ 0.002 && pause(100_000_000) ≈ 0.005
+    @test pause(200_000_000) == 0.01 && pause(3_600_000_000_000) == 0.01
+    @test pause(typemax(UInt64)) == 0.01
     @test MarketTickStreamer.CALLER_POLL_S == 0.01
     if Sys.isunix()
         child = joinpath(@__DIR__, "last_waiter_child.jl")
