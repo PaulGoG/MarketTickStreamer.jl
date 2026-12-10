@@ -113,7 +113,7 @@ The pipeline's safety margins.
 | `max_symbols` | Subscription cap. |
 | `min_free_disk_gb` | Refuse to start, and stop an active session, below this free space. |
 | `max_live_heap_mb` | Live-heap ceiling, checked between backfill pages and between spill-compaction groups; past it a full GC runs, and if the heap is still above it the run stops with a `ResourceError`. In-memory compaction is bounded by `compact_mem_fraction` instead. |
-| `max_open_spill_files` | File handles a spilling compaction keeps open at once. |
+| `max_open_spill_files` | File handles a spilling compaction keeps open at once. Each holds up to 64 KiB of lines not yet written. |
 | `compact_mem_fraction` | Share of the free RAM an in-memory compaction may claim; beyond it the run spills. |
 | `spill_headroom` | Scratch space a spilling compaction requires, as a multiple of the input size. |
 | `compact_footprint_factor` | Estimated in-memory footprint per byte of input, which decides whether a file fits in memory. Only its ratio to `compact_mem_fraction` enters the decision. |

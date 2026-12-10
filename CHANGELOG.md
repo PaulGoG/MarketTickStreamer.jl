@@ -8,56 +8,70 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ### Fixed
 - A CSV day file written to a disk that could not take it was cut without an
-  error. `compact_raw` returned the file's path as on success: of 100 000
-  prints compacted into a filesystem with 2 MiB free, the file under the
-  day's name held 30 161 rows, the last one cut, and there was no exception,
-  no log record and no marker. A day compacted again took the cut file under
-  its name, the whole one kept as its `_#1` backup. Julia's `IOStream`
-  returns a short count and throws nothing for a block above its 32 KiB
-  buffer that the file cannot take, and CSV.jl does not look at the counts of
-  its writes. A day file is now written whole or not at all: the write throws
-  `ResourceError` and the day keeps the file it had. Present since 0.1.0. An
-  Arrow day file threw `SystemError` at its close in the cases run and throws
-  `ResourceError` now.
-  Which CSV day files an earlier release cut cannot always be told from the
-  files alone. One that ends in the middle of a row was cut. One cut at the
-  end of a row, about one in seventy at 70 bytes a row, reads without a
-  warning and has fewer rows than its raw parts or its vendor file hold.
-  Write again every CSV day that was written while its disk was full:
-  compact it from its raw parts where they were kept, import its vendor file
-  with `replace = true`, or backfill it with `backfill.resume = false`. A
-  file that comes out different takes the day's name and the earlier one
-  becomes a `_#N` backup.
+  error and took the day's name. `compact_raw` returned the file's path as on
+  success: of 100 000 prints compacted into a filesystem with 2 MiB free, the
+  file under the day's name held 30 161 rows, the last one cut, and there was
+  no exception, no log record and no marker. A day compacted again took the
+  cut file under its name, the whole one kept as its `_#1` backup. Present
+  since 0.1.0. Julia's `IOStream` returns a short count and throws nothing
+  for a block above its 32 KiB buffer that the file cannot take, and CSV.jl
+  does not look at the counts of its writes. A day whose last block of rows
+  fitted that buffer was spared: the close threw `SystemError` and the day
+  kept its file (32 868 prints into the same filesystem). A day file is now
+  written whole or not at all: the write throws `ResourceError` and the day
+  keeps the file it had. An Arrow day file threw `SystemError` at its close
+  in the cases run and throws `ResourceError` now.
+  Which CSV day files an earlier release cut cannot be told from the files
+  alone. Of the 70 places at which a row of a test file could be cut,
+  `read_processed` failed at 64 and read the file without a warning at 6: at
+  the end of the row, and inside its last column, the print's id, which then
+  reads as a shorter number. The number of rows does not tell either, since
+  a compaction drops duplicates. Write again every CSV day that was written
+  while its disk was full: compact it from its raw parts where they were
+  kept, import its vendor file with `replace = true`, or backfill it with
+  `backfill.resume = false`. A file that comes out different takes the day's
+  name and the earlier one becomes a `_#N` backup.
 - A batch of the raw sink written while room returned was counted as written
-  with part of it missing. Of 5000 prints written to a part whose size limit
-  was lifted in mid-batch, the part was as long as the whole batch and held
-  2777 of them, the others' place taken by a hole. While the file could not
-  grow, the sink threw `SystemError`, as did the rewrite of a sidecar and the
-  incomplete-day marker. The raw sink, the sidecars and the marker now write
-  through the check the downloader has used since 2.4.2: each throws
-  `ResourceError` at the first block the file cannot take, and a part then
-  holds the lines that fit, the last of them possibly cut. The scratch copy
-  of a spill compaction, which was written as the sink wrote, goes through
-  the same check and names `:scratch` as the resource.
+  with part of it missing. Of 5000 prints written to a part limited to
+  100 000 bytes, the limit lifted as the sink reached print 3000, the part
+  was as long as the whole batch and held 2777 of them, the others' place
+  taken by a hole. The scratch copy of a spill compaction, and a sidecar
+  longer than the stream's buffer, were written in the same way. While the
+  file could not grow, the sink threw `SystemError`, as did the rewrite of a
+  sidecar and the incomplete-day marker. All of them now write through the
+  check the downloader has used since 2.4.2: each throws `ResourceError` at
+  the first block the file cannot take, with `:scratch` as the resource for
+  a spill file, and a part then holds the lines that fit, the last of them
+  possibly cut. An interrupt signal that arrives during that very write is
+  thrown in place of the `ResourceError`. What is checked is the writing of
+  a file: a full disk met by the rename that follows, by the link or copy of
+  a backup or by a session's manifest snapshot is reported as Julia reports
+  it (`Base.IOError`), as before, with the files as they were.
 - A sidecar rewrite that failed left `<sidecar>.partial` beside the sidecar;
   the temporary file is removed.
 - The manual gave "a download ends with the interrupt" as the reason a bulk
   backfill says nothing at its start under `--threads=1`, without the
   exception it lists elsewhere on the same page, the refresh timer of the
-  session's lock. Measured: with the lock held, its first refresh past (a
-  minute into the session) and a download whose host had gone silent, the
-  first Ctrl-C was lost in 8 of 8 trials under `--threads=1` and in 6 of 6
-  under `--threads=2,0`, the lock was not refreshed again, and a second
-  Ctrl-C ended the call. Under `--threads=1` with the host still sending, and
-  before the first refresh, 8 of 8 trials each ended at the first Ctrl-C, as
-  did 4 of 4 with an interactive thread. The page says so now. The behavior
-  is unchanged.
+  session's lock. Measured on Julia 1.13.5, with the lock held and a download
+  whose host had gone silent: a first Ctrl-C sent after the lock's first
+  refresh, a minute into the session, was lost in 14 of 14 trials under
+  `--threads=1` and in 6 of 6 under `--threads=2,0`; the lock was not
+  refreshed again, and a second Ctrl-C ended the call. Under `--threads=1` a
+  first Ctrl-C ended the call in 12 of 12 trials sent before the first
+  refresh, and in 8 of 8 sent after it to a download whose host was still
+  sending; with an interactive thread it did in 4 of 4 on the silent host.
+  The page says so now. The behavior is unchanged.
 
 ### Changed
 - An Arrow day file is serialized in memory before it is written, so that the
   write can be checked as one block; its bytes are those of earlier releases.
-  An uncompressed file is held once in memory beside its table while it is
-  written (about 44 bytes per print).
+  For an uncompressed day of 2 000 000 prints (84 MiB) the peak of the live
+  heap during the write rose from 0.13 to 1.4 file sizes above its start.
+- Each open spill file of a compaction holds up to 64 KiB of lines not yet
+  written, where its stream held up to 32 KiB: about 16 to 34 MiB at the
+  default `limits.max_open_spill_files` of 256.
+- `RawSink` keeps its file behind the checked writer: its undocumented field
+  `io` is no longer an `IOStream`.
 
 ## [2.4.3] - 2026-12-10
 

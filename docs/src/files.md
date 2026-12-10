@@ -208,11 +208,12 @@ with the same bytes leaves the file as it was. A file the disk cannot take
 does not get the day's name: the write throws `ResourceError`, its partial
 file is removed and the day keeps the file it had. Releases before 2.4.4 cut
 a CSV day file on a full disk without an error and renamed it into place. A
-file that ends in the middle of a row was cut that way; one cut at the end of
-a row reads without a warning and only has fewer rows than its raw parts or
-its vendor file. A CSV day written while its disk was full is to be written
-again: compacted from its raw parts where they were kept, imported with
-`replace = true`, or backfilled with `backfill.resume = false`. The tree has
+file cut in the middle of a row mostly fails to read; one cut at the end of a
+row, or inside its last column, the id, reads without a warning, and the
+number of rows does not tell, since a compaction drops duplicates. A CSV day
+written while its disk was full is to be written again: compacted from its
+raw parts where they were kept, imported with `replace = true`, or backfilled
+with `backfill.resume = false`. The tree has
 no source dimension: an ITCH or IEX day is filed where a capture of that day
 would be, so each source (capture, ITCH, IEX) has a data tree of its own.
 

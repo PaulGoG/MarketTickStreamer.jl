@@ -196,10 +196,11 @@ and where the interrupt lands decides what it does:
   on, and ten minutes after the last refresh another starter can break the
   lock. The timer takes the interrupt when it arrives after the lock's first
   refresh, a minute into the session, while every other task of the session
-  waits: with a download whose host had gone silent, in 8 of 8 trials under
-  `--threads=1` and in 6 of 6 under `--threads=2,0`, where a second Ctrl-C
-  then ended the call. Under `--threads=1` with the host still sending, or
-  before the first refresh, each of 8 trials ended at the first Ctrl-C.
+  waits: with a download whose host had gone silent, in 14 of 14 trials
+  under `--threads=1` and in 6 of 6 under `--threads=2,0` on Julia 1.13.5,
+  where a second Ctrl-C then ended the call. Under `--threads=1` the first
+  Ctrl-C ended the call in 8 of 8 trials with the host still sending, and in
+  12 of 12 sent before the first refresh.
 
 With `--threads=N,0` and N ≥ 2, Ctrl-C can also end the Julia process. Two
 ends were seen, both in a task that is finishing: `fatal: error thrown and no

@@ -123,11 +123,12 @@ end
 Write what the sink still holds and close its file. A file that cannot take it
 is closed all the same and [`ResourceError`](@ref) is thrown. An interrupt
 leaves the part open with what the sink still holds, and the call can be
-repeated. The file is never
-reopened, and the sink takes no further writes. A part the sink opened and
-never wrote to (the part after a roll that ended the session, or the only part
-of a session without prints) is removed: an empty part carries nothing, and
-one left behind reads as the stub of an aborted session.
+repeated; one that arrives during a write the file cannot take is thrown in
+place of the `ResourceError`. The file is never reopened, and the sink takes
+no further writes. A part the sink opened and never wrote to (the part after a
+roll that ended the session, or the only part of a session without prints) is
+removed: an empty part carries nothing, and one left behind reads as the stub
+of an aborted session.
 """
 function close_sink!(s::RawSink)
     close(s.io)
@@ -569,8 +570,9 @@ input byte, `spill_headroom` the scratch space required as a multiple of the
 input size, and `max_open_spill_files` the number of spill files held open at
 once: further groups are served by closing the least recently written file and
 reopening it in append mode, so the pass works within the process's
-file-descriptor limit however many symbol-days the input spans. The pipeline
-takes all of them from `[limits]`.
+file-descriptor limit however many symbol-days the input spans. Each open
+file holds up to 64 KiB of lines not yet written. The pipeline takes all of
+them from `[limits]`.
 
 Arrow output stores the `symbol`, `exchange`, `conditions` and `tape` columns
 dictionary-encoded, which leaves the read cost unchanged and takes a liquid US
