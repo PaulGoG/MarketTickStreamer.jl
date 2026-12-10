@@ -8,12 +8,15 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ### Changed
 - A backfill and the day-file fetchers (`fetch_itch50`, `fetch_iex_hist`)
-  started without an interactive thread warn at their start, as a capture
-  does. A backfill over REST warns that an interrupt taken while a page
-  arrives can be lost. With `--threads=N,0` and N ≥ 2 each of them, a capture
-  included, warns that an interrupt can end the Julia process. A bulk backfill
-  and the fetchers have nothing else to warn of and say nothing under
-  `--threads=1`, where a download ends with the interrupt.
+  warn at their start, by thread layout, of what an interrupt can do, as a
+  capture does. Under `--threads=1` a backfill over REST warns that an
+  interrupt taken while a page is requested can be lost; a bulk backfill and
+  the fetchers say nothing there, where a download ends with the interrupt.
+  Under `--threads=N,0` with N ≥ 2 each of them, a capture included, warns
+  that an interrupt can end the Julia process. The advice of the warning no
+  longer names the option Julia was started with, since `JULIA_NUM_THREADS`
+  gives the same layouts: it asks for an interactive thread
+  (`--threads=auto` or `--threads=N,1`).
 
 ### Fixed
 - An interrupt signal taken by a task of a vendor download in the instant it
@@ -36,10 +39,10 @@ Notable changes to MarketTickStreamer.jl. The format follows
   for the file to catch up with it, looks again every hundredth of a second.
 - The architecture and deployment pages treated `--threads=1` and
   `--threads=N,0` as one case. With N ≥ 2 and no interactive thread, Ctrl-C
-  can end the Julia process, whatever the package does
-  ([JuliaLang/julia#56462](https://github.com/JuliaLang/julia/issues/56462)).
-  A download on several connections under `--threads=2,0` was ended that way
-  in 2 of 110 runs with 2.4.2. The pages now describe the case and advise
+  can end the Julia process
+  ([JuliaLang/julia#56462](https://github.com/JuliaLang/julia/issues/56462)):
+  a download on four connections under `--threads=2,0` was ended that way in
+  2 of 110 runs with 2.4.2. The pages now describe the case and advise
   against the layout.
 
 ## [2.4.2] - 2026-12-08
