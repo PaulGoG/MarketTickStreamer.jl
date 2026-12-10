@@ -530,8 +530,8 @@ function load_config(path::AbstractString = _default_config_path())
         ),
     )
     rate_sleep = _cfg_value(bf, "backfill", "rate_limit_sleep_s", Float64, 0.35)
-    # A pause that is not finite, or beyond what a timer counts in
-    # milliseconds, would be refused in the middle of the run.
+    # A pause that is not finite would be refused in the middle of the run
+    # (`_sleep_often`); the bound is that of every interval of a configuration.
     0 <= rate_sleep <= MAX_INTERVAL_S || throw(
         ArgumentError("backfill.rate_limit_sleep_s must be in [0, 1e16], got $rate_sleep"),
     )

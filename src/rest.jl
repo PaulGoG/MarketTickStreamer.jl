@@ -211,8 +211,12 @@ function _warn_shared_thread(
 end
 
 # The longest pause between two looks of a caller that waits for a task it
-# started, in seconds.
+# started, in seconds, as asked of `sleep`, whose timer adds a millisecond.
 const CALLER_POLL_S = 0.01
+
+# The pause before the next look of a caller that has waited `waited_ns`: a
+# twentieth of that time, from a millisecond up to `CALLER_POLL_S`.
+_look_pause(waited_ns::Integer) = clamp(waited_ns / 2.0e10, 0.001, CALLER_POLL_S)
 
 # Wait for `task` to end, waiting anew at least every `CALLER_POLL_S`; nothing is
 # thrown for a task that failed. Julia throws an interrupt in the task that last
@@ -222,15 +226,15 @@ const CALLER_POLL_S = 0.01
 # session's lock, from its first refresh on, took the interrupt whenever the
 # request's own tasks were waiting on a silent host, and the call went on. A
 # caller that waits anew every few milliseconds is the last to have waited but
-# for that long after another task did. The pause between two looks is a
-# twentieth of the time waited so far, from a millisecond up to
-# `CALLER_POLL_S`, so that a task's end is seen within a twentieth of its
-# duration: a fixed pause of 10 ms cost each chunk of a transfer 5.5 ms on
-# average, which doubled the time of one from a host on the same machine.
+# for that long after another task did. The pause between two looks follows
+# the time waited so far (`_look_pause`), so that a task's end is seen within
+# about a twentieth of its duration: a fixed pause of 10 ms cost each chunk of
+# a transfer 5.5 ms on average, which doubled the time of one from a host on
+# the same machine.
 function _wait_often(task::Task)
     began = time_ns()
     while !istaskdone(task)
-        sleep(clamp((time_ns() - began) / 2.0e10, 0.001, CALLER_POLL_S))
+        sleep(_look_pause(time_ns() - began))
     end
     return nothing
 end
@@ -240,7 +244,8 @@ end
 # `_wait_often`. The time is taken from the monotonic clock, as `sleep` takes
 # it: a step of the system's clock neither cuts short a pause that a server
 # asked for nor stretches one. A delay that is negative or not finite is
-# refused, as `sleep` refuses it.
+# refused, as `sleep` refuses it; a finite one too long for a timer, which
+# `sleep` refuses as well, is slept piece by piece.
 function _sleep_often(delay::Real)
     delay >= 0 && isfinite(delay) || throw(ArgumentError("cannot sleep for $delay seconds"))
     began = time_ns()
