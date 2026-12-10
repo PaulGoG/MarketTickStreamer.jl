@@ -607,7 +607,7 @@ function write_session_meta(
         ),
     )
     return _safesave(joinpath(cfg.raw_dir, "$(sid).meta.toml")) do tmp
-        open(io -> TOML.print(io, meta), tmp, "w")
+        _checked_open(io -> TOML.print(io, meta), tmp)
     end
 end
 
@@ -621,11 +621,18 @@ start_session_meta(cfg::Config, sid::AbstractString; started_utc::DateTime) =
     write_session_meta(cfg, sid; status = "running", started_utc)
 
 # Rewrite `path` through a sibling temporary file and a rename, so a reader
-# never sees a truncated sidecar.
+# never sees a truncated sidecar. The temporary file is written through a
+# `_CheckedWriter`; when the write or the rename fails it is removed, `path` is
+# left as it was and the failure is thrown.
 function _rewrite_atomic(write::Function, path::AbstractString)
     tmp = path * ".partial"
-    open(write, tmp, "w")
-    mv(tmp, path; force = true)
+    try
+        _checked_open(write, tmp)
+        mv(tmp, path; force = true)
+    catch
+        rm(tmp; force = true)
+        rethrow()
+    end
     return path
 end
 

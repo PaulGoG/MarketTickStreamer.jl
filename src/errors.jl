@@ -32,9 +32,10 @@ Base.showerror(io::IO, e::MarketTickStreamerError) =
     ResourceError(resource, msg)
 
 A resource is short of what the operation needs. `resource` is `:disk` (free
-space on the data tree below `limits.min_free_disk_gb`, or a vendor download
-whose write the disk cannot take), `:scratch` (no room for a spill
-compaction's scratch copy), `:heap` (live heap above
+space on the data tree below `limits.min_free_disk_gb`, or a write the disk
+cannot take: of a vendor download, a raw part, a day file, a sidecar or a
+marker), `:scratch` (no room for a spill compaction's scratch copy, at its
+start or while it is written), `:heap` (live heap above
 `limits.max_live_heap_mb`) or `:memory` (a read that would exceed its share
 of free memory).
 """

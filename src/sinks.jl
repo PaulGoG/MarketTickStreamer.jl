@@ -51,7 +51,7 @@ mutable struct RawSink
     max_bytes::Int64
     part::Int
     path::String
-    io::IOStream
+    io::_CheckedWriter{IOStream}
     bytes::Int64
 end
 
@@ -81,7 +81,7 @@ function open_raw_sink(dir::AbstractString, prefix::AbstractString; max_mb::Inte
         Int64(max_mb) * 1024 * 1024,
         part,
         path,
-        open(path, "a"),
+        _CheckedWriter(_open_checked(path, "a"), path),
         0,
     )
 end
@@ -89,7 +89,7 @@ end
 function _roll!(s::RawSink)
     close(s.io)
     s.part, s.path = _fresh_part(s.dir, s.prefix, s.part + 1)
-    s.io = open(s.path, "a")
+    s.io = _CheckedWriter(_open_checked(s.path, "a"), s.path)
     s.bytes = 0
     return s
 end
@@ -100,6 +100,10 @@ end
 Append a batch of trades as NDJSON lines and flush the stream once (buffered
 writes reach the OS per batch, not per line). Rolls to a new part once a batch
 brings the file to the size limit; a batch is not split.
+
+The batch has reached the file when the call returns. A file that cannot take
+it (a full disk, a quota, a size limit) throws [`ResourceError`](@ref); the
+part then holds the lines that fit, the last of them possibly cut.
 """
 function write_batch!(s::RawSink, trades::AbstractVector{Trade})
     isempty(trades) && return s
@@ -116,14 +120,14 @@ end
 """
     close_sink!(s::RawSink) -> Nothing
 
-Flush and close the sink's file handle. The file is never reopened, and the
-sink takes no further writes. A part the sink opened and never wrote to (the
-part after a roll that ended the session, or the only part of a session
-without prints) is removed: an empty part carries nothing, and one left
-behind reads as the stub of an aborted session.
+Write what the sink still holds and close its file. A file that cannot take it
+is closed all the same and [`ResourceError`](@ref) is thrown. The file is never
+reopened, and the sink takes no further writes. A part the sink opened and
+never wrote to (the part after a roll that ended the session, or the only part
+of a session without prints) is removed: an empty part carries nothing, and
+one left behind reads as the stub of an aborted session.
 """
 function close_sink!(s::RawSink)
-    flush(s.io)
     close(s.io)
     s.bytes == 0 && filesize(s.path) == 0 && rm(s.path; force = true)
     return nothing
@@ -292,15 +296,28 @@ function _retire_other_format!(dir::AbstractString, date::Date, format::Symbol)
     return nothing
 end
 
+# The day's file, written through a `_CheckedWriter`: `CSV.write` does not look
+# at the counts of its writes, and on a disk that could not take the file it
+# returned as on success with a cut file, which then took the day's name. Here
+# such a write throws `ResourceError` and `_safesave` leaves the day as it was.
 function _write_day(path::AbstractString, out, format::Symbol, compression::Symbol)
     return _safesave(path) do tmp
         if format === :csv
-            CSV.write(tmp, out)
+            _checked_open(io -> CSV.write(io, out), tmp)
         else
             for c in DICTIONARY_COLUMNS
                 out[!, c] = Arrow.DictEncode(out[!, c])
             end
-            Arrow.write(tmp, out; compress = compression === :none ? nothing : compression)
+            # Arrow.jl needs `position` of its stream and writes from a task of its
+            # own: the file is built in memory and written in one piece.
+            buf = IOBuffer()
+            Arrow.write(
+                buf,
+                out;
+                file = true,
+                compress = compression === :none ? nothing : compression,
+            )
+            _checked_open(io -> write(io, take!(buf)), tmp)
         end
     end
 end
@@ -399,7 +416,7 @@ function _write_marker(path::AbstractString, reason::AbstractString)
     tag = _partial_tag()
     tmp = "$(chopsuffix(path, ".toml")).$(tag).partial.toml"
     try
-        open(tmp, "w") do io
+        _checked_open(tmp) do io
             println(
                 io,
                 "# The day's file under its canonical name is known to be incomplete.",
@@ -493,6 +510,9 @@ it displaces is kept as a numbered backup `YYYY-MM-DD_#N.csv|.arrow`
 (safesave semantics, see `_safesave`). A day already on disk in the other
 format is superseded: that file moves to its own format's backups, so the day
 keeps one file. Returns the list of files written.
+
+A day file is written whole or not at all: when the disk cannot take it, the
+call throws [`ResourceError`](@ref) and the day keeps the file it had.
 
 A day file known to hold an incomplete day gets the marker
 `<file>.incomplete.toml` beside it (`YYYY-MM-DD.csv.incomplete.toml`, keys
@@ -804,11 +824,14 @@ end
 # Open spill files, bounded. A (symbol, day) group's file is opened in append
 # mode on demand; when the pool is full the least recently written handle is
 # closed, and reopened later if its group recurs. `seen` remembers every group
-# ever written so the second pass can find its file.
+# ever written so the second pass can find its file. The files are written
+# through `_CheckedWriter`: a scratch filesystem that cannot take a line throws
+# `ResourceError(:scratch, ...)`, where the second pass would otherwise read a
+# copy with lines missing.
 mutable struct SpillPool
     dir::String
     capacity::Int
-    handles::Dict{Tuple{String,Date},IOStream}
+    handles::Dict{Tuple{String,Date},_CheckedWriter{IOStream}}
     last_use::Dict{Tuple{String,Date},Int}
     seen::Set{Tuple{String,Date}}
     clock::Int
@@ -817,7 +840,7 @@ end
 SpillPool(dir::AbstractString, capacity::Integer) = SpillPool(
     String(dir),
     Int(capacity),
-    Dict{Tuple{String,Date},IOStream}(),
+    Dict{Tuple{String,Date},_CheckedWriter{IOStream}}(),
     Dict{Tuple{String,Date},Int}(),
     Set{Tuple{String,Date}}(),
     0,
@@ -836,7 +859,12 @@ function _spill_handle!(pool::SpillPool, key::Tuple{String,Date})
         close(pop!(pool.handles, victim))
     end
     push!(pool.seen, key)
-    return pool.handles[key] = open(_spill_path(pool, key), "a")
+    path = _spill_path(pool, key)
+    return pool.handles[key] = _CheckedWriter(
+        _open_checked(path, "a"; resource = :scratch),
+        path;
+        resource = :scratch,
+    )
 end
 
 function _close_all!(pool::SpillPool)
