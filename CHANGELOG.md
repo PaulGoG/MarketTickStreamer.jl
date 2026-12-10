@@ -18,24 +18,46 @@ Notable changes to MarketTickStreamer.jl. The format follows
   its writes. A day file is now written whole or not at all: the write throws
   `ResourceError` and the day keeps the file it had. Present since 0.1.0. An
   Arrow day file threw `SystemError` at its close in the cases run and throws
-  `ResourceError` now. A CSV day file that ends in the middle of a row was
-  written that way: compact the day again from its raw parts, or import its
-  vendor file again.
-- The raw sink, the sidecars and the incomplete-day marker lost bytes without
-  an error when room returned while they wrote. A batch of 5000 prints
-  written to a part whose size limit was lifted in mid-batch was counted as
-  written: the part was as long as the batch and held 2778 of its lines.
-  While the file could not grow these writes threw `SystemError`. Each now
-  throws `ResourceError` at the first block the file cannot take, and a part
-  then holds the lines that fit, the last of them possibly cut. The scratch
-  copy of a spill compaction, written in the same way, goes through the same
-  check and names `:scratch` as the resource.
+  `ResourceError` now.
+  Which CSV day files an earlier release cut cannot always be told from the
+  files alone. One that ends in the middle of a row was cut. One cut at the
+  end of a row, about one in seventy at 70 bytes a row, reads without a
+  warning and has fewer rows than its raw parts or its vendor file hold.
+  Write again every CSV day that was written while its disk was full:
+  compact it from its raw parts where they were kept, import its vendor file
+  with `replace = true`, or backfill it with `backfill.resume = false`. A
+  file that comes out different takes the day's name and the earlier one
+  becomes a `_#N` backup.
+- A batch of the raw sink written while room returned was counted as written
+  with part of it missing. Of 5000 prints written to a part whose size limit
+  was lifted in mid-batch, the part was as long as the whole batch and held
+  2777 of them, the others' place taken by a hole. While the file could not
+  grow, the sink threw `SystemError`, as did the rewrite of a sidecar and the
+  incomplete-day marker. The raw sink, the sidecars and the marker now write
+  through the check the downloader has used since 2.4.2: each throws
+  `ResourceError` at the first block the file cannot take, and a part then
+  holds the lines that fit, the last of them possibly cut. The scratch copy
+  of a spill compaction, which was written as the sink wrote, goes through
+  the same check and names `:scratch` as the resource.
 - A sidecar rewrite that failed left `<sidecar>.partial` beside the sidecar;
   the temporary file is removed.
+- The manual gave "a download ends with the interrupt" as the reason a bulk
+  backfill says nothing at its start under `--threads=1`, without the
+  exception it lists elsewhere on the same page, the refresh timer of the
+  session's lock. Measured: with the lock held, its first refresh past (a
+  minute into the session) and a download whose host had gone silent, the
+  first Ctrl-C was lost in 8 of 8 trials under `--threads=1` and in 6 of 6
+  under `--threads=2,0`, the lock was not refreshed again, and a second
+  Ctrl-C ended the call. Under `--threads=1` with the host still sending, and
+  before the first refresh, 8 of 8 trials each ended at the first Ctrl-C, as
+  did 4 of 4 with an interactive thread. The page says so now. The behavior
+  is unchanged.
 
 ### Changed
 - An Arrow day file is serialized in memory before it is written, so that the
-  write can be checked as one block. Its bytes are those of earlier releases.
+  write can be checked as one block; its bytes are those of earlier releases.
+  An uncompressed file is held once in memory beside its table while it is
+  written (about 44 bytes per print).
 
 ## [2.4.3] - 2026-12-10
 

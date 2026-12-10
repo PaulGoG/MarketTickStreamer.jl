@@ -194,7 +194,12 @@ and where the interrupt lands decides what it does:
   its read timeout;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
-  lock.
+  lock. The timer takes the interrupt when it arrives after the lock's first
+  refresh, a minute into the session, while every other task of the session
+  waits: with a download whose host had gone silent, in 8 of 8 trials under
+  `--threads=1` and in 6 of 6 under `--threads=2,0`, where a second Ctrl-C
+  then ended the call. Under `--threads=1` with the host still sending, or
+  before the first refresh, each of 8 trials ended at the first Ctrl-C.
 
 With `--threads=N,0` and N ≥ 2, Ctrl-C can also end the Julia process. Two
 ends were seen, both in a task that is finishing: `fatal: error thrown and no
@@ -226,10 +231,11 @@ A capture or a backfill over REST started without an interactive thread warns
 at its start of the costliest case: the sink task for a capture, a page's
 request for a backfill. A bulk backfill and the day-file fetchers
 (`fetch_itch50`, `fetch_iex_hist`) warn under `--threads=N,0` and say nothing
-under `--threads=1`, where a download ends with the interrupt. No warning
-names the cases that remain: the guard tasks of a capture, the session lock's
-refresh timer of any session, and a request read whole outside a backfill's
-pages (the clock call before a capture, IEX's index before a fetch).
+under `--threads=1`, where the interrupt ends a download whichever of the
+download's own tasks takes it. No warning names the cases that remain: the
+guard tasks of a capture, the session lock's refresh timer of any session, a
+bulk backfill included, and a request read whole outside a backfill's pages
+(the clock call before a capture, IEX's index before a fetch).
 
 ## 5. Failure handling
 

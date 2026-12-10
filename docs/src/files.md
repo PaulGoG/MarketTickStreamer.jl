@@ -207,11 +207,14 @@ displaced file as `<YYYY-MM-DD>_#N.<ext>`, `N` counting up from 1; a rewrite
 with the same bytes leaves the file as it was. A file the disk cannot take
 does not get the day's name: the write throws `ResourceError`, its partial
 file is removed and the day keeps the file it had. Releases before 2.4.4 cut
-a CSV day file on a full disk without an error and renamed it into place; a
-CSV day file that ends in the middle of a row was written that way and is to
-be compacted again. The tree has no source
-dimension: an ITCH or IEX day is filed where a capture of that day would be,
-so each source (capture, ITCH, IEX) has a data tree of its own.
+a CSV day file on a full disk without an error and renamed it into place. A
+file that ends in the middle of a row was cut that way; one cut at the end of
+a row reads without a warning and only has fewer rows than its raw parts or
+its vendor file. A CSV day written while its disk was full is to be written
+again: compacted from its raw parts where they were kept, imported with
+`replace = true`, or backfilled with `backfill.resume = false`. The tree has
+no source dimension: an ITCH or IEX day is filed where a capture of that day
+would be, so each source (capture, ITCH, IEX) has a data tree of its own.
 
 A day file is marked `<file>.incomplete.toml` when its compaction knew the day
 to be partial:
