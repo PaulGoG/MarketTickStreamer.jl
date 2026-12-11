@@ -2974,7 +2974,7 @@ end
             else
                 HTTP.setstatus(http, 503)
                 # The longest pause a server is granted: it outlasts the test,
-                # whose three children are signalled one after another.
+                # whose three children are signaled one after another.
                 HTTP.setheader(http, "Retry-After" => "600")
                 HTTP.setheader(http, "Content-Length" => "0")
                 HTTP.startwrite(http)
