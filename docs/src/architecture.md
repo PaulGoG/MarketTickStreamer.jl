@@ -196,17 +196,18 @@ and where the interrupt lands decides what it does:
   milliseconds and took the interrupt in 10 of 10;
 - in the session lock's refresh timer, it ends the refresh: the session runs
   on, and ten minutes after the last refresh another starter can break the
-  lock. The timer is the task that last waited only in the instant after a
-  refresh, one a minute: the caller of a download, of a request and of a
-  backfill's pauses waits anew every few milliseconds, 11 ms at the longest
-  and 0.1 s in a pause, and a capture's sink looks every 50 ms. Through 2.4.4
-  such a caller waited once, and the timer took the interrupt whenever it
-  arrived after the lock's first refresh, a minute into the session, while
-  the other tasks of the session waited on a host gone silent: in 14 of 14
-  trials under `--threads=1` and in 6 of 6 under `--threads=2,0` on Julia
-  1.13.5, where a second Ctrl-C then ended the call. With the caller waiting
-  anew, the first Ctrl-C ended the call in 8 of 8 and in 6 of 6 trials under
-  the same conditions, and the timer went on refreshing.
+  lock. The caller of a download, of a request and of a backfill's pauses
+  waits anew every few milliseconds (it asks Julia's timer for 10 ms at most
+  between two looks and for 0.1 s at most in a pause), and the timer is then
+  the task that last waited only in the instant after a refresh, one a
+  minute. A capture waits as before. Through 2.4.4 such a caller waited once,
+  and the timer took the interrupt whenever it arrived after the lock's first
+  refresh, a minute into the session, while the other tasks of the session
+  waited on a host gone silent: in 14 of 14 trials under `--threads=1` and in
+  6 of 6 under `--threads=2,0` on Julia 1.13.5, where a second Ctrl-C then
+  ended the call. With the caller waiting anew, the first Ctrl-C ended the
+  call in 8 of 8 and in 6 of 6 trials under the same conditions, and the
+  timer went on refreshing.
 
 With `--threads=N,0` and N ≥ 2, Ctrl-C can also end the Julia process. Two
 ends were seen, both in a task that is finishing: `fatal: error thrown and no
