@@ -20,20 +20,20 @@ Notable changes to MarketTickStreamer.jl. The format follows
   it is again the task that last waited. Under the same conditions the first
   Ctrl-C ended the call in 8 of 8 trials under `--threads=1` and in 6 of 6
   under `--threads=2,0`, in each of two batches, and the timer was still
-  running afterwards. An interrupt that arrives in the
-  instant after a refresh, before the caller has waited again, still goes to
-  the timer; a capture waits as before. The same wait cures a second case:
-  under `--threads=2,0` a request whose answer had not begun lost the
-  interrupt in 8 of 10 trials with 2.4.4, running through its read timeout
-  and its retry, and in none of 10 now.
+  running afterwards. An interrupt that arrives in the instant after a
+  refresh, before the caller has waited again, still goes to the timer; a
+  capture waits as before. The same wait cures a second case: under
+  `--threads=2,0` a request whose answer had not begun lost the interrupt in
+  8 of 10 trials with 2.4.4, running through its read timeout and its retry,
+  and in none of 10 now.
 
 ### Changed
 - A request and a chunk of a download return to their caller a little after
   they are complete: between two looks the caller pauses for a twentieth of
   the time it has waited, between 1 ms and 10 ms, to which Julia's timer adds
-  a millisecond. A transfer of 200 MB on one
-  connection from a host on the same machine took 0.168 s against 0.134 s
-  (medians of five runs); a transfer on several connections is not affected.
+  a millisecond. A transfer of 200 MB on one connection from a host on the
+  same machine took 0.168 s against 0.134 s (medians of five runs); a
+  transfer on several connections is not affected.
 
 ## [2.4.4] - 2026-12-10
 
