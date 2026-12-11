@@ -6,6 +6,19 @@ Notable changes to MarketTickStreamer.jl. The format follows
 
 ## [Unreleased]
 
+## [2.4.5] - 2026-12-11
+
+Without an interactive thread, the first Ctrl-C of a backfill or a download
+that held the session's lock could be taken by the lock's refresh timer and
+lost, from the lock's first refresh on; under `--threads=N,0` a request whose
+answer had not begun could lose it as well. The caller of a download, of a
+request and of a backfill's pauses now waits anew every few milliseconds, so
+that the interrupt finds it but in the instant after a refresh. An interrupt
+taken while the body of a backfill page arrives is still lost, as the manual
+says. A request and a chunk of a download return to their caller a few
+milliseconds after they are complete. No file, configuration key, status or
+exported name is added, removed or redefined.
+
 ### Fixed
 - Without an interactive thread, the first Ctrl-C of a backfill or a download
   that held the session's lock could go to the lock's refresh timer and be
@@ -1620,7 +1633,8 @@ against the historical SIP tape.
 - An offline test suite driven by an in-process mock of the Alpaca REST and
   WebSocket APIs, with Aqua static quality assurance.
 
-[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.4...HEAD
+[Unreleased]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.5...HEAD
+[2.4.5]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.4...v2.4.5
 [2.4.4]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.3...v2.4.4
 [2.4.3]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.2...v2.4.3
 [2.4.2]: https://github.com/PaulGoG/MarketTickStreamer.jl/compare/v2.4.1...v2.4.2
