@@ -40,7 +40,7 @@ MarketTickStreamerMakieExt = "CairoMakie"
 MarketTickStreamerUnicodePlotsExt = "UnicodePlots"
 
 [compat]
-Arrow = "2"
+Arrow = "2, 3.0"
 Base64 = "1"
 CRC32c = "1"
 CSV = "1.1"
